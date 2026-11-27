@@ -38,11 +38,15 @@ import {extractAudioPayload} from './frame';
  */
 const DEFAULT_OUTPUT_FORMAT = 'audio-24khz-96kbitrate-mono-mp3';
 
-/** WebSocket 合成全局超时时间（秒） */
-const SYNTHESIS_TIMEOUT_SEC = 60;
+/**
+ * 单次 TTS 请求总时限（秒）
+ * @description Bob 默认 TTS 超时为 60 秒；预留 5 秒用于音频编码和完成回调，
+ *   避免插件在宿主已经放弃请求后才返回迟到的成功结果。
+ */
+const REQUEST_TIMEOUT_SEC = 55;
 
-/** WebSocket 合成全局超时时间（毫秒） */
-const SYNTHESIS_TIMEOUT_MS = SYNTHESIS_TIMEOUT_SEC * 1000;
+/** 单次 TTS 请求总时限（毫秒） */
+const REQUEST_TIMEOUT_MS = REQUEST_TIMEOUT_SEC * 1000;
 
 /**
  * 握手超时时间（毫秒）
@@ -50,13 +54,6 @@ const SYNTHESIS_TIMEOUT_MS = SYNTHESIS_TIMEOUT_SEC * 1000;
  *   避免握手阶段丢事件时一直挂到 Bob 的插件超时。
  */
 const CONNECT_TIMEOUT_MS = 10000;
-
-/**
- * 超时回调最小经过时间（秒）
- * @description 防止运行时定时器 shim 异常导致超时回调被提前触发。
- *   若回调触发时实际经过时间不足此阈值，则忽略本次超时。
- */
-const MIN_ELAPSED_SEC = 5;
 
 /**
  * 最大尝试次数（含首次）
@@ -74,8 +71,8 @@ const RETRY_BASE_DELAY_MS = 200;
 
 /**
  * 单次尝试耗时上限（毫秒）
- * @description 单次尝试已耗时超过该值（多为合成阶段的 60 秒超时）时不再重试，
- *   否则用户要等数分钟才看到错误，而且重试也不会更接近成功。
+ * @description 单次尝试已耗时超过该值时不再重试，避免异常缓慢的连接或合成过程
+ *   耗尽整次请求的剩余预算。
  */
 const RETRY_ELAPSED_LIMIT_MS = 15000;
 
@@ -214,6 +211,30 @@ function makeEdgeError(message: string, detail: string, retryable: boolean, rate
 }
 
 /**
+ * 返回距离请求截止时间剩余的毫秒数
+ *
+ * @param deadline - 请求截止时间戳
+ * @returns 剩余毫秒数，已过期时为 0
+ */
+function remainingMs(deadline: number): number {
+    return Math.max(0, deadline - Date.now());
+}
+
+/**
+ * 构造请求总时限已耗尽的错误
+ *
+ * @returns 不可重试的超时错误
+ */
+function makeRequestTimeoutError(): EdgeError {
+    return makeEdgeError(
+        `Edge TTS 请求超时（${REQUEST_TIMEOUT_SEC}s）`,
+        'request timeout',
+        false,
+        false,
+    );
+}
+
+/**
  * 归一化任意异常为 {@link EdgeError}
  *
  * @param raw - 捕获到的任意异常
@@ -261,10 +282,16 @@ function logAttemptFailure(attempt: number, err: EdgeError, retrying: boolean): 
  *
  * @param params - 语音合成请求参数
  * @param outputFormat - 已校验的音频输出格式
+ * @param deadline - 整次 TTS 请求的统一截止时间戳
  * @returns MP3 格式的音频字节数组
  */
-function synthesizeOnce(params: SynthesisRequest, outputFormat: string): Promise<number[]> {
+function synthesizeOnce(params: SynthesisRequest, outputFormat: string, deadline: number): Promise<number[]> {
     return new Promise<number[]>((resolve, reject) => {
+        if (remainingMs(deadline) <= 0) {
+            reject(makeRequestTimeoutError());
+            return;
+        }
+
         const requestId = createConnectionId();
         const connectionId = createConnectionId();
         const muid = createConnectionId();
@@ -272,21 +299,23 @@ function synthesizeOnce(params: SynthesisRequest, outputFormat: string): Promise
         let finished = false;
         let socket: BobWebSocket | undefined;
         let connectTimer: ReturnType<typeof setTimeout> | undefined;
-        let synthesisTimer: ReturnType<typeof setTimeout> | undefined;
-        let openTime = 0;
+        let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
 
         function cleanup(): void {
             if (connectTimer != null) {
                 clearTimeout(connectTimer);
                 connectTimer = undefined;
             }
-            if (synthesisTimer != null) {
-                clearTimeout(synthesisTimer);
-                synthesisTimer = undefined;
+            if (deadlineTimer != null) {
+                clearTimeout(deadlineTimer);
+                deadlineTimer = undefined;
             }
-            if (socket && socket.close) {
-                try { socket.close(); } catch (_) {}
+            const activeSocket = socket;
+            socket = undefined;
+            if (activeSocket && activeSocket.close) {
+                try { activeSocket.close(); } catch (_) {}
             }
+            chunks.length = 0;
         }
 
         function done(err: Error | null, bytes?: number[]): void {
@@ -305,6 +334,14 @@ function synthesizeOnce(params: SynthesisRequest, outputFormat: string): Promise
         }
 
         try {
+            deadlineTimer = setTimeout(() => {
+                fail(
+                    `Edge TTS 请求超时（${REQUEST_TIMEOUT_SEC}s）`,
+                    'request timeout',
+                    false,
+                );
+            }, remainingMs(deadline));
+
             socket = $websocket!.new({
                 url: buildWebSocketUrl(connectionId),
                 allowSelfSignedSSLCertificates: true,
@@ -312,13 +349,14 @@ function synthesizeOnce(params: SynthesisRequest, outputFormat: string): Promise
                 header: buildWebSocketHeaders(muid),
             });
 
+            const connectBudgetMs = Math.min(CONNECT_TIMEOUT_MS, remainingMs(deadline));
             connectTimer = setTimeout(() => {
                 fail(
-                    `Edge TTS 连接超时（${CONNECT_TIMEOUT_MS / 1000}s 内未建立连接）`,
+                    `Edge TTS 连接超时（${Math.ceil(connectBudgetMs / 1000)}s 内未建立连接）`,
                     'connect timeout',
                     true,
                 );
-            }, CONNECT_TIMEOUT_MS);
+            }, connectBudgetMs);
 
             socket.listenOpen(function () {
                 if (finished) return;
@@ -326,17 +364,12 @@ function synthesizeOnce(params: SynthesisRequest, outputFormat: string): Promise
                     clearTimeout(connectTimer);
                     connectTimer = undefined;
                 }
-                openTime = Date.now();
-                synthesisTimer = setTimeout(() => {
-                    const elapsed = (Date.now() - openTime) / 1000;
-                    if (elapsed < MIN_ELAPSED_SEC) return;
-                    fail(`Edge TTS 合成超时（${SYNTHESIS_TIMEOUT_SEC}s）`, 'synthesis timeout', true);
-                }, SYNTHESIS_TIMEOUT_MS);
                 socket!.sendString(buildSpeechConfig(requestId, outputFormat));
                 socket!.sendString(makeSsmlMessage(requestId, buildSsml({ ...params, style: '' })));
             });
 
             socket.listenReceiveData(function (_, data) {
+                if (finished) return;
                 try {
                     const payload = extractAudioPayload(data);
                     if (payload.length > 0) {
@@ -348,7 +381,16 @@ function synthesizeOnce(params: SynthesisRequest, outputFormat: string): Promise
             });
 
             socket.listenReceiveString(function (_, message) {
+                if (finished) return;
                 if (String(message).indexOf('Path:turn.end') >= 0) {
+                    if (remainingMs(deadline) <= 0) {
+                        fail(
+                            `Edge TTS 请求超时（${REQUEST_TIMEOUT_SEC}s）`,
+                            'request timeout',
+                            false,
+                        );
+                        return;
+                    }
                     const bytes = concatBytes(chunks);
                     if (bytes.length === 0) {
                         fail('Edge TTS 没有返回音频数据', 'empty audio', true);
@@ -359,6 +401,7 @@ function synthesizeOnce(params: SynthesisRequest, outputFormat: string): Promise
             });
 
             socket.listenError(function (_, error) {
+                if (finished) return;
                 const {detail, rateLimited} = describeSocketError(error);
                 fail(
                     rateLimited
@@ -402,7 +445,7 @@ function synthesizeOnce(params: SynthesisRequest, outputFormat: string): Promise
  *   1. 校验运行时是否支持 `$websocket` API；
  *   2. 解析输出格式并尝试合成（{@link synthesizeOnce}）；
  *   3. 失败且错误可重试时，按指数退避等待后再次尝试，最多 {@link MAX_ATTEMPTS} 次；
- *   4. 重试耗尽后抛出带尝试次数的可读错误。
+ *   4. 所有尝试共享 {@link REQUEST_TIMEOUT_MS} 截止时间，超时后清理连接并返回错误。
  *
  * @param params - 语音合成请求参数
  * @returns MP3 格式的音频字节数组（`number[]`）
@@ -415,17 +458,28 @@ export async function synthesizeViaEdgeTts(params: SynthesisRequest): Promise<nu
 
     const outputFormat = resolveOutputFormat(params.outputFormat);
 
+    const deadline = Date.now() + REQUEST_TIMEOUT_MS;
     let attempts = 0;
     let last: EdgeError | undefined;
 
     while (attempts < MAX_ATTEMPTS) {
+        if (remainingMs(deadline) <= 0) {
+            last = makeRequestTimeoutError();
+            break;
+        }
+
         attempts++;
         const startedAt = Date.now();
         try {
-            return await synthesizeOnce(params, outputFormat);
+            return await synthesizeOnce(params, outputFormat, deadline);
         } catch (raw) {
             const err = toEdgeError(raw);
             last = err;
+            if (remainingMs(deadline) <= 0) {
+                last = makeRequestTimeoutError();
+                logAttemptFailure(attempts, last, false);
+                break;
+            }
             const elapsed = Date.now() - startedAt;
             const retrying = err.retryable !== false
                 && attempts < MAX_ATTEMPTS
@@ -434,7 +488,16 @@ export async function synthesizeViaEdgeTts(params: SynthesisRequest): Promise<nu
             if (!retrying) break;
 
             const waitMs = RETRY_BASE_DELAY_MS * Math.pow(2, attempts - 1) + Math.floor(Math.random() * 100);
+            if (waitMs >= remainingMs(deadline)) {
+                await delay(remainingMs(deadline));
+                last = makeRequestTimeoutError();
+                break;
+            }
             await delay(waitMs);
+            if (remainingMs(deadline) <= 0) {
+                last = makeRequestTimeoutError();
+                break;
+            }
         }
     }
 
