@@ -363,23 +363,55 @@ function bobFetch(url, options) {
     if (typeof g.setTimeout === 'undefined') {
         var _nextTimerId = 1;
         var _activeTimers = {};
+        var _nativeTimerIds = {};
+        var _hasTimerSchedule = typeof $timer !== 'undefined' && $timer
+            && typeof $timer.schedule === 'function';
+        var _hasTimerInvalidate = _hasTimerSchedule
+            && typeof $timer.invalidate === 'function';
+        var _hasTaskDelay = typeof $task !== 'undefined' && $task
+            && typeof $task.delay === 'function';
+
         g.setTimeout = function (fn, ms) {
             var id = _nextTimerId++;
+            var delayMs = Number(ms);
+            if (!isFinite(delayMs) || delayMs < 0) delayMs = 0;
             _activeTimers[id] = true;
             var callback = function () {
                 if (_activeTimers[id]) {
                     delete _activeTimers[id];
+                    delete _nativeTimerIds[id];
                     try { fn(); } catch (_) {}
                 }
             };
-            if (typeof $task !== 'undefined' && $task.delay) {
-                $task.delay((ms || 0) / 1000, callback);
+
+            if (_hasTimerSchedule) {
+                try {
+                    var timerId = $timer.schedule({
+                        interval: delayMs / 1000,
+                        repeats: false,
+                        handler: callback,
+                    });
+                    if (timerId != null) {
+                        _nativeTimerIds[id] = timerId;
+                    }
+                    return id;
+                } catch (_) {
+                    // 旧版运行时可能只有 $task.delay，继续走下面的兼容分支。
+                }
+            }
+            if (_hasTaskDelay) {
+                try { $task.delay(delayMs / 1000, callback); } catch (_) {}
             }
             return id;
         };
         g.clearTimeout = function (id) {
             if (id != null && id !== 0) {
                 delete _activeTimers[id];
+                var timerId = _nativeTimerIds[id];
+                delete _nativeTimerIds[id];
+                if (_hasTimerInvalidate && timerId != null) {
+                    try { $timer.invalidate(timerId); } catch (_) {}
+                }
             }
         };
     }
