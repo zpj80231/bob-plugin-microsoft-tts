@@ -31,6 +31,7 @@ import {
 } from './protocol';
 import {concatBytes} from '../../util/bytes';
 import {extractAudioPayload} from './frame';
+import {EdgeReplayCache} from './replay';
 
 /**
  * 默认音频输出格式
@@ -75,6 +76,18 @@ const RETRY_BASE_DELAY_MS = 200;
  *   耗尽整次请求的剩余预算。
  */
 const RETRY_ELAPSED_LIMIT_MS = 15000;
+
+/**
+ * 成功音频的内存重放时长（毫秒）
+ * @description 仅在最后一次合成完成或命中后保留 20 秒，避免长期占用内存。
+ */
+const REPLAY_TTL_MS = 20000;
+
+/**
+ * 可保留用于重放的单次音频最大字节数
+ * @description 超过该大小的音频仍会正常返回，但不会进入内存缓存。
+ */
+const REPLAY_MAX_BYTES = 8 * 1024 * 1024;
 
 /** 限流判定：429 出现在状态码字段或错误文本中 */
 const RATE_LIMIT_RE = /(?:^|\D)429(?:\D|$)/;
@@ -135,6 +148,9 @@ interface SocketFailureClassification {
     rateLimited: boolean;
 }
 
+/** Edge TTS 短时内存重放缓存 */
+const replayCache = new EdgeReplayCache(REPLAY_TTL_MS, REPLAY_MAX_BYTES);
+
 /**
  * 解析音频输出格式
  * @description 校验用户配置的输出格式，仅支持包含 `'mp3'` 的格式字符串，
@@ -147,6 +163,27 @@ function resolveOutputFormat(format: string | undefined): string {
     if (!format) return DEFAULT_OUTPUT_FORMAT;
     if (format.indexOf('mp3') >= 0) return format;
     return DEFAULT_OUTPUT_FORMAT;
+}
+
+/**
+ * 构造 Edge TTS 请求身份
+ * @description 只包含实际影响 Edge 合成结果的文本和参数；`style` 会被固定为空，
+ *   provider 与自定义端点也不参与 Edge 合成，因此不纳入缓存 key。
+ *
+ * @param params - 语音合成请求参数
+ * @param outputFormat - 已解析的音频输出格式
+ * @returns 可用于比较的稳定字符串
+ */
+function buildReplayKey(params: SynthesisRequest, outputFormat: string): string {
+    return JSON.stringify([
+        params.text,
+        params.locale,
+        params.voice,
+        params.rate,
+        params.pitch,
+        params.volume,
+        outputFormat,
+    ]);
 }
 
 /**
@@ -555,25 +592,16 @@ function synthesizeOnce(params: SynthesisRequest, outputFormat: string, deadline
 }
 
 /**
- * 通过 Edge 大声朗读 WebSocket 协议进行语音合成
- * @description 使用 Bob 的 `$websocket` API 与 Microsoft Edge 大声朗读服务建立
- *   WebSocket 连接，发送 SSML 请求并接收合成音频数据。处理流程：
- *   1. 校验运行时是否支持 `$websocket` API；
- *   2. 解析输出格式并尝试合成（{@link synthesizeOnce}）；
- *   3. 失败且错误可重试时，按指数退避等待后再次尝试，最多 {@link MAX_ATTEMPTS} 次；
- *   4. 所有尝试共享 {@link REQUEST_TIMEOUT_MS} 截止时间，超时后清理连接并返回错误。
+ * 执行带重试的 Edge TTS 合成
+ * @description 所有尝试共享 {@link REQUEST_TIMEOUT_MS} 截止时间；失败且错误可重试时，
+ *   按指数退避等待后再次尝试，最多 {@link MAX_ATTEMPTS} 次。
  *
  * @param params - 语音合成请求参数
+ * @param outputFormat - 已解析的音频输出格式
  * @returns MP3 格式的音频字节数组（`number[]`）
- * @throws 当运行时不支持 `$websocket`、重试后仍连接失败、音频数据为空时抛出错误
+ * @throws 当重试后仍失败或请求超时时抛出错误
  */
-export async function synthesizeViaEdgeTts(params: SynthesisRequest): Promise<number[]> {
-    if (typeof $websocket === 'undefined' || !$websocket || !$websocket.new) {
-        throw makeError('api', 'Edge TTS 需要 Bob 1.6.0+ 的 $websocket API');
-    }
-
-    const outputFormat = resolveOutputFormat(params.outputFormat);
-
+async function synthesizeWithRetry(params: SynthesisRequest, outputFormat: string): Promise<number[]> {
     const deadline = Date.now() + REQUEST_TIMEOUT_MS;
     let attempts = 0;
     let last: EdgeError | undefined;
@@ -618,4 +646,24 @@ export async function synthesizeViaEdgeTts(params: SynthesisRequest): Promise<nu
     }
 
     throw finalizeFailure(last!, attempts);
+}
+
+/**
+ * 通过 Edge 大声朗读 WebSocket 协议进行语音合成
+ * @description 使用 Bob 的 `$websocket` API 与 Microsoft Edge 大声朗读服务建立
+ *   WebSocket 连接，发送 SSML 请求并接收合成音频数据。相同的成功请求会在内存中
+ *   保留 20 秒，短时间内再次请求时直接复用音频；并发相同请求共享同一次合成。
+ *
+ * @param params - 语音合成请求参数
+ * @returns MP3 格式的音频字节数组（`number[]`）
+ * @throws 当运行时不支持 `$websocket`、重试后仍连接失败、音频数据为空时抛出错误
+ */
+export async function synthesizeViaEdgeTts(params: SynthesisRequest): Promise<number[]> {
+    if (typeof $websocket === 'undefined' || !$websocket || !$websocket.new) {
+        throw makeError('api', 'Edge TTS 需要 Bob 1.6.0+ 的 $websocket API');
+    }
+
+    const outputFormat = resolveOutputFormat(params.outputFormat);
+    const replayKey = buildReplayKey(params, outputFormat);
+    return replayCache.run(replayKey, () => synthesizeWithRetry(params, outputFormat));
 }
