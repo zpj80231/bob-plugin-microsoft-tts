@@ -80,11 +80,18 @@ const RETRY_ELAPSED_LIMIT_MS = 15000;
 const RATE_LIMIT_RE = /(?:^|\D)429(?:\D|$)/;
 
 /**
- * 服务端明确拒绝的关闭原因
- * @description 命中这些关键字说明请求内容本身有问题（语音不存在、SSML 非法等），
- *   重试只会得到同样的结果。
+ * 服务端明确拒绝的错误文案
+ * @description 仅匹配具体的不可修复错误，避免把单独出现的 `invalid` 或 `ssml`
+ *   误判为永久错误；5xx 与 429 会在分类时优先视为可重试。
  */
-const FATAL_CLOSE_RE = /unsupported voice|not supported|invalid|synthesis request|ssml/i;
+const PERMANENT_REJECTION_RE = new RegExp(
+    'unsupported\\s+voice'
+    + '|(?:invalid|unsupported)\\s+(?:request|ssml|voice)'
+    + '|(?:request|ssml)\\s+(?:(?:is|was)\\s+)?invalid'
+    + '|invalid\\s+synthesis\\s+request'
+    + '|ssml\\s+(?:syntax|format|parse|parsing)\\s+error',
+    'i',
+);
 
 /**
  * Bob 原生层透出的错误类型 → 中文提示
@@ -109,6 +116,24 @@ type EdgeError = Error & {
     /** 是否为服务端限流（HTTP 429） */
     rateLimited?: boolean;
 };
+
+/** WebSocket 回调错误的归一化信息 */
+interface SocketErrorInfo {
+    /** 可直接展示和分类的错误文本 */
+    detail: string;
+    /** 错误对象携带的 HTTP 状态码 */
+    statusCode?: number;
+    /** WebSocket 关闭码 */
+    closeCode?: number;
+}
+
+/** 单次 WebSocket 失败的分类结果 */
+interface SocketFailureClassification {
+    /** 是否允许重试 */
+    retryable: boolean;
+    /** 是否为服务端限流 */
+    rateLimited: boolean;
+}
 
 /**
  * 解析音频输出格式
@@ -144,19 +169,25 @@ function truncate(text: string, max: number): string {
  *   才回退到 JSON。
  *
  * @param error - 回调收到的原始错误
- * @returns 可读的错误描述与是否属于限流
+ * @returns 可读的错误描述及可用于重试分类的结构化状态码
  */
-function describeSocketError(error: unknown): { detail: string; rateLimited: boolean } {
+function describeSocketError(error: unknown): SocketErrorInfo {
     if (typeof error === 'string') {
-        return {detail: error, rateLimited: RATE_LIMIT_RE.test(error)};
+        return {detail: error};
     }
     if (error instanceof Error) {
-        return {detail: error.message, rateLimited: RATE_LIMIT_RE.test(error.message)};
+        const record = error as Error & {statusCode?: unknown; code?: unknown};
+        return {
+            detail: error.message,
+            statusCode: toHttpStatus(record.statusCode),
+            closeCode: toCloseCode(record.code),
+        };
     }
     if (error && typeof error === 'object') {
         const record = error as Record<string, unknown>;
         const parts: string[] = [];
-        let rateLimited = false;
+        let statusCode: number | undefined;
+        let closeCode: number | undefined;
 
         // 按“信息量”从高到低挑选字段
         const textKeys = ['message', 'reason', 'error', 'type', 'description'];
@@ -165,33 +196,112 @@ function describeSocketError(error: unknown): { detail: string; rateLimited: boo
         for (const key of textKeys) {
             const value = record[key];
             if (typeof value === 'string' && value) {
-                if (RATE_LIMIT_RE.test(value)) rateLimited = true;
                 parts.push(key === 'type' && ERROR_TYPE_HINTS[value] ? ERROR_TYPE_HINTS[value] : value);
             }
         }
         for (const key of numberKeys) {
             const value = record[key];
             if (typeof value === 'number' || (typeof value === 'string' && value)) {
-                if (RATE_LIMIT_RE.test(String(value))) rateLimited = true;
                 parts.push(key + '=' + value);
+                if (key === 'code') {
+                    closeCode = closeCode || toCloseCode(value);
+                }
+                statusCode = statusCode || toHttpStatus(value);
             }
         }
 
         if (parts.length > 0) {
-            return {detail: parts.join(', '), rateLimited};
+            return {detail: parts.join(', '), statusCode, closeCode};
         }
 
         try {
             const json = JSON.stringify(error);
             if (json && json !== '{}') {
-                return {detail: truncate(json, 200), rateLimited: RATE_LIMIT_RE.test(json)};
+                return {detail: truncate(json, 200), statusCode, closeCode};
             }
         } catch (_) {
             // JSON.stringify 可能因循环引用抛错，落到下面的兜底
         }
-        return {detail: Object.prototype.toString.call(error), rateLimited: false};
+        return {detail: Object.prototype.toString.call(error), statusCode, closeCode};
     }
-    return {detail: String(error), rateLimited: false};
+    return {detail: String(error)};
+}
+
+/**
+ * 把未知值转换为 HTTP 状态码
+ *
+ * @param value - 原始状态字段
+ * @returns 400–599 范围内的整数，否则为 `undefined`
+ */
+function toHttpStatus(value: unknown): number | undefined {
+    const code = toInteger(value);
+    return code != null && code >= 400 && code <= 599 ? code : undefined;
+}
+
+/**
+ * 把未知值转换为 WebSocket 关闭码
+ *
+ * @param value - 原始关闭码字段
+ * @returns 1000–4999 范围内的整数，否则为 `undefined`
+ */
+function toCloseCode(value: unknown): number | undefined {
+    const code = toInteger(value);
+    return code != null && code >= 1000 && code <= 4999 ? code : undefined;
+}
+
+/**
+ * 把数字或纯数字字符串转换为整数
+ *
+ * @param value - 原始值
+ * @returns 整数，无法转换时为 `undefined`
+ */
+function toInteger(value: unknown): number | undefined {
+    if (typeof value === 'number' && isFinite(value)) return Math.trunc(value);
+    if (typeof value === 'string' && /^\d+$/.test(value)) return Number(value);
+    return undefined;
+}
+
+/**
+ * 从错误文案中提取 HTTP 状态码
+ *
+ * @param detail - 原始错误描述
+ * @returns 400–599 范围内的状态码，否则为 `undefined`
+ */
+function extractHttpStatus(detail: string): number | undefined {
+    const match = detail.match(/(?:^|\D)([45]\d{2})(?:\D|$)/);
+    if (!match) return undefined;
+    return toHttpStatus(match[1]);
+}
+
+/**
+ * 统一判断 WebSocket 失败是否可以重试
+ * @description 429、5xx 和未知传输错误保持可重试；明确的请求内容错误不重试。
+ *   5xx 与 429 优先于错误文案，避免服务端错误详情中偶然出现 `invalid` 或 `ssml`
+ *   时被误判为永久失败。
+ *
+ * @param info - 归一化后的错误信息
+ * @returns 重试与限流标记
+ */
+function classifySocketFailure(info: SocketErrorInfo): SocketFailureClassification {
+    const httpStatus = info.statusCode || extractHttpStatus(info.detail);
+
+    if (httpStatus === 429 || RATE_LIMIT_RE.test(info.detail)) {
+        return {retryable: true, rateLimited: true};
+    }
+    if (httpStatus != null && httpStatus >= 500 && httpStatus <= 599) {
+        return {retryable: true, rateLimited: false};
+    }
+    if (httpStatus != null && httpStatus >= 400 && httpStatus < 500
+        && httpStatus !== 408 && httpStatus !== 409 && httpStatus !== 425) {
+        return {retryable: false, rateLimited: false};
+    }
+    if (info.closeCode === 1008) {
+        return {retryable: false, rateLimited: false};
+    }
+    if (PERMANENT_REJECTION_RE.test(info.detail)) {
+        return {retryable: false, rateLimited: false};
+    }
+    return {retryable: true, rateLimited: false};
 }
 
 /**
@@ -402,13 +512,14 @@ function synthesizeOnce(params: SynthesisRequest, outputFormat: string, deadline
 
             socket.listenError(function (_, error) {
                 if (finished) return;
-                const {detail, rateLimited} = describeSocketError(error);
+                const info = describeSocketError(error);
+                const {retryable, rateLimited} = classifySocketFailure(info);
                 fail(
                     rateLimited
                         ? 'Edge TTS 服务端限流（HTTP 429）'
-                        : `Edge TTS WebSocket 连接失败：${detail}`,
-                    detail,
-                    true,
+                        : `Edge TTS WebSocket 连接失败：${info.detail}`,
+                    info.detail,
+                    retryable,
                     rateLimited,
                 );
             });
@@ -420,12 +531,17 @@ function synthesizeOnce(params: SynthesisRequest, outputFormat: string, deadline
                     if (finished) return;
                     const code = rest.filter((item): item is number => typeof item === 'number')[0];
                     const reason = rest.filter((item): item is string => typeof item === 'string').join(' ');
-                    const retryable = !FATAL_CLOSE_RE.test(reason);
+                    const detail = 'close ' + (code == null ? '' : code) + ' ' + reason;
+                    const {retryable, rateLimited} = classifySocketFailure({
+                        detail,
+                        closeCode: code,
+                    });
                     const label = code == null ? '连接被关闭' : '连接被关闭（code=' + code + '）';
                     fail(
                         `Edge TTS ${label}${reason ? '：' + reason : ''}`,
-                        'close ' + (code == null ? '' : code) + ' ' + reason,
+                        detail,
                         retryable,
+                        rateLimited,
                     );
                 });
             }
