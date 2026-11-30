@@ -2,6 +2,14 @@
   "identifier": "io.zpj80231.bob-plugin-microsoft-tts",
   "versions": [
     {
+      "version": "1.2.0",
+      "desc": "【新功能】\n• 新增所有 Provider 通用的音频 LRU 缓存：5 分钟 TTL、最多 10 条，相同请求并发合并\n• Edge TTS 超时预算按文本长度自适应：50 个有效发音单位以内 8 秒，最长 55 秒\n\n【修复】\n• Edge TTS 重试改为 500ms 起步的指数退避，握手超时改为 4~6 秒，慢握手最多重试一次\n• 完善 HTTP 重试、长文本分块、Azure Token 校验和 Provider 兼容性\n• 统一 Edge WebSocket 永久错误分类和请求截止时间，避免慢请求重复重试\n• 修复 Bob 运行时缺失定时器时 setTimeout 不可用的问题\n• Edge TTS WebSocket 超时改为跟随本次请求预算，避免长文本被提前截断\n\n【说明】\n• 音频缓存仅保存在内存中，根据策略过期或 Bob 重启后自动清空",
+      "sha256": "dd1c35534905e1bf50e0c4b4768b7c1037538f81a2668713eb07ba0142c387f4",
+      "url": "https://github.com/zpj80231/bob-plugin-microsoft-tts/releases/download/v1.2.0/bob-plugin-microsoft-tts-v1.2.0.bobplugin",
+      "minBobVersion": "1.8.0",
+      "timestamp": 1796037518253
+    },
+    {
       "version": "1.1.1",
       "desc": "【Fixes】\n• 修复 Edge TTS 间歇性报「WebSocket 连接失败：{\"code\":0,\"type\":...}」的问题：微软 api.msedgeservices.com 会间歇性以 HTTP 429 拒绝 WebSocket 握手（实测成功率约 50%~85%，响应体为空且没有 Retry-After）。现在连接阶段失败会自动按指数退避重试，最多 4 次（200 / 400 / 800ms + 抖动）；服务端明确拒绝的错误（如 Unsupported voice）不重试。\n• Edge TTS 错误提示可读化：不再直接输出 Bob 原生层错误对象的 JSON，改为提取可读描述（如「服务端拒绝握手（HTTP 状态非 101，常见于限流 429 或封禁 403）」）；命中 429 时提示「服务端限流」，重试耗尽时附带尝试次数。\n• Edge TTS 新增 10 秒握手超时与连接关闭（listenClose）处理，避免服务端拒绝连接时一直等到插件超时。",
       "sha256": "b369196dfbb2b5349b030c1a2b7e66a27945f1c2a17f3a999e4539286b6e9258",
