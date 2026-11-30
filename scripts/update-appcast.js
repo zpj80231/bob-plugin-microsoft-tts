@@ -16,6 +16,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {buildAppcastEntry, computeSha256, upsertAppcast, writeJson} from './appcast.js';
+import {buildAppcastDescription, loadReleaseNotes} from './release-notes.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(__dirname, '..');
@@ -23,6 +24,7 @@ const infoPath = path.join(root, 'info.json');
 const pkgPath = path.join(root, 'package.json');
 const appcastPath = path.join(root, 'appcast.json');
 const releaseDir = path.join(root, 'release');
+const changelogPath = path.join(root, 'CHANGELOG.md');
 
 const version = (process.argv[2] || process.env.VERSION || '').replace(/^v/, '');
 if (!version) {
@@ -56,12 +58,14 @@ if (info.version !== version) {
 }
 
 // 2. 以当前 appcast 为基底追加条目（保留历史版本）
+const releaseNotes = loadReleaseNotes(changelogPath, version);
 const appcast = readJson(appcastPath);
 const entry = buildAppcastEntry({
     version,
     sha256: computeSha256(artifactPath),
     repository,
     minBobVersion: info.minBobVersion || '1.8.0',
+    desc: buildAppcastDescription(releaseNotes),
 });
 const before = (appcast.versions || []).map((item) => item.version).join(', ');
 const next = upsertAppcast(appcast, entry);

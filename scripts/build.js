@@ -10,7 +10,7 @@
  *   4. adm-zip 打包：info.json + icon.png + main.js → release/*.bobplugin
  *   5. 计算 SHA256（用于 appcast 校验）
  *   6. 更新根目录 appcast.json（Bob 依赖此文件判断插件更新）
- *   7. 生成 release/release-notes.md（GitHub Release 发布说明）
+ *   7. 从 CHANGELOG.md 读取当前版本说明并生成 release/release-notes.md
  *
  * 版本号检测优先级：
  *   1. VERSION 环境变量（显式指定）
@@ -27,6 +27,7 @@ import {fileURLToPath} from 'node:url';
 import esbuild from 'esbuild';
 import AdmZip from 'adm-zip';
 import {buildAppcastEntry, upsertAppcast} from './appcast.js';
+import {buildAppcastDescription, loadReleaseNotes} from './release-notes.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -45,6 +46,7 @@ const repository = process.env.GITHUB_REPOSITORY || 'zpj80231/bob-plugin-microso
 const artifactName = `bob-plugin-microsoft-tts-v${version}.bobplugin`;
 const artifactPath = path.join(releaseDir, artifactName);
 const notesPath = path.join(releaseDir, 'release-notes.md');
+const releaseNotes = loadReleaseNotes(changelogPath, version);
 
 console.log(`Building version: ${version} (tag: ${tag})`);
 
@@ -189,6 +191,7 @@ function updateAppcast() {
         sha256,
         repository,
         minBobVersion: info.minBobVersion || '1.8.0',
+        desc: buildAppcastDescription(releaseNotes),
     });
 
     fs.writeFileSync(appcastPath, `${JSON.stringify(upsertAppcast(appcast, entry), null, 2)}\n`);
@@ -197,14 +200,13 @@ function updateAppcast() {
 
 /**
  * 生成 GitHub Release 发布说明
- * 从 CHANGELOG.md 提取当前版本的完整变更内容，附加下载链接和 SHA256。
+ * 使用 CHANGELOG.md 中的版本说明，附加下载链接和 SHA256。
  */
 function generateReleaseNotes() {
-    const changelogSection = extractChangelogSection(changelogPath, tag);
     const notes = [
         `## bob-plugin-microsoft-tts ${tag}`,
         '',
-        changelogSection.trim(),
+        releaseNotes.trim(),
         '',
         '### 下载',
         '',
@@ -218,39 +220,4 @@ function generateReleaseNotes() {
 
 function readJson(file) {
     return JSON.parse(fs.readFileSync(file, 'utf8'));
-}
-
-/**
- * 从 CHANGELOG.md 中提取指定版本标题下的内容
- * 兼容三种格式：
- *   - 手动维护：`## v1.0.0 (2026-05-25)`
- *   - conventional-changelog 生成：`# 1.0.0 (2026-05-25)` 或 `## 1.0.0 (2026-05-25)`
- * 提取到下一个同级或更高级标题为止。
- */
-function extractChangelogSection(file, heading) {
-    const lines = fs.readFileSync(file, 'utf8').split(/\r?\n/);
-    const bareVersion = heading.replace(/^v/, '');
-    const startPattern = new RegExp(`^#{1,2}\\s+(v?${escapeRegExp(bareVersion)})(?:\\s|$|\\()`);
-    const nextPattern = /^#{1,2}\s+/;
-    const section = [];
-    let capture = false;
-
-    for (const line of lines) {
-        if (!capture && startPattern.test(line)) {
-            capture = true;
-            continue;
-        }
-        if (capture && nextPattern.test(line)) break;
-        if (capture) section.push(line);
-    }
-
-    const text = section.join('\n').trim();
-    if (!text) {
-        throw new Error(`CHANGELOG.md does not contain release notes for ${heading}`);
-    }
-    return text;
-}
-
-function escapeRegExp(value) {
-    return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
