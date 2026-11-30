@@ -258,6 +258,7 @@ function bobResponse(resp) {
 
 function isBytesLike(value) {
     if (!value || typeof value !== 'object') return false;
+    if (isBobData(value)) return true;
     if (Array.isArray(value)) return true;
     if (typeof Buffer !== 'undefined' && Buffer.isBuffer(value)) return true;
     // Uint8Array / 类数组：有 length 且 0..length-1 都是 number
@@ -266,6 +267,11 @@ function isBytesLike(value) {
         return true;
     }
     return false;
+}
+
+function isBobData(value) {
+    if (typeof $data === 'undefined' || !$data || typeof $data.isData !== 'function') return false;
+    try { return !!$data.isData(value); } catch (_) { return false; }
 }
 
 function pickBytes(resp) {
@@ -319,7 +325,15 @@ function bobFetch(url, options) {
                 handler: function (resp) {
                     var hasStatus = resp && resp.response && resp.response.statusCode != null;
                     if (resp && resp.error && !hasStatus) {
-                        reject(new Error('网络错误：' + nativeUtils.stringifyValue(resp.error)));
+                        var transportError = new Error('网络错误：' + nativeUtils.stringifyValue(resp.error));
+                        transportError.cause = resp.error;
+                        if (resp.error && typeof resp.error === 'object') {
+                            if (resp.error.code != null) transportError.code = resp.error.code;
+                            if (resp.error.domain != null) transportError.domain = resp.error.domain;
+                            if (resp.error.debugMessage != null) transportError.debugMessage = resp.error.debugMessage;
+                            if (resp.error.userInfo != null) transportError.userInfo = resp.error.userInfo;
+                        }
+                        reject(transportError);
                         return;
                     }
                     resolve(bobResponse(resp || {}));
@@ -415,10 +429,17 @@ function bobFetch(url, options) {
             }
         };
     }
-    if (typeof g.console === 'undefined') {
-        g.console = {
-            log: function () { if (typeof $log !== 'undefined' && $log.info) $log.info(Array.prototype.join.call(arguments, ' ')); },
-            error: function () { if (typeof $log !== 'undefined' && $log.error) $log.error(Array.prototype.join.call(arguments, ' ')); },
-        };
+    var consoleInfo = function () {
+        if (typeof $log !== 'undefined' && $log.info) $log.info(Array.prototype.join.call(arguments, ' '));
+    };
+    var consoleError = function () {
+        if (typeof $log !== 'undefined' && $log.error) $log.error(Array.prototype.join.call(arguments, ' '));
+    };
+    if (!g.console || typeof g.console !== 'object') {
+        g.console = {};
     }
+    if (typeof g.console.log !== 'function') g.console.log = consoleInfo;
+    if (typeof g.console.info !== 'function') g.console.info = consoleInfo;
+    if (typeof g.console.warn !== 'function') g.console.warn = consoleError;
+    if (typeof g.console.error !== 'function') g.console.error = consoleError;
 })();

@@ -34,6 +34,32 @@ interface CachedToken {
 let tokenCache: CachedToken = { endpoint: null, token: null, expiredAt: null };
 
 /**
+ * 判断值是否为有效的 Azure 端点响应
+ *
+ * @param value - 解析后的响应体
+ * @returns 是否包含非空区域和 Token
+ */
+function isTokenEndpoint(value: unknown): value is TokenEndpoint {
+    if (!value || typeof value !== 'object') return false;
+    const record = value as Record<string, unknown>;
+    return typeof record.r === 'string' && record.r.length > 0
+        && typeof record.t === 'string' && record.t.length > 0;
+}
+
+/**
+ * 返回当前缓存端点
+ *
+ * @returns 可用缓存，不存在时返回 `undefined`
+ */
+function getCachedEndpoint(): AzureEndpoint | undefined {
+    if (!tokenCache.endpoint || !tokenCache.token) return undefined;
+    return {
+        region: tokenCache.endpoint.r,
+        token: tokenCache.token,
+    };
+}
+
+/**
  * 生成 Microsoft Translator 签名格式的 UTC 日期字符串。
  *
  * @returns 格式如 `'thu, 01 jan 2026 00:00:00 gmt'`（全小写）
@@ -105,7 +131,11 @@ function decodeJwtPayload(jwt: string): Record<string, unknown> {
     for (let i = 0; i < bytes.length; i++) {
         text += String.fromCharCode(bytes[i]);
     }
-    return JSON.parse(text) as Record<string, unknown>;
+    const payload = JSON.parse(text) as unknown;
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+        throw makeError('api', 'Azure 认证 JWT payload 格式无效');
+    }
+    return payload as Record<string, unknown>;
 }
 
 /** Azure TTS 端点信息 */
@@ -153,20 +183,55 @@ export async function getAzureEndpoint(): Promise<AzureEndpoint> {
     });
 
     if (!response.ok) {
-        if (tokenCache.token) {
+        const cached = getCachedEndpoint();
+        if (cached) {
             console.warn(`Azure 认证端点刷新失败(${response.status})，使用缓存 Token`);
-            return { region: tokenCache.endpoint!.r, token: tokenCache.token };
+            return cached;
         }
         resetTokenCache();
         throw makeError('api', `Azure 认证端点获取失败：${response.status}`, undefined, response.status);
     }
 
-    const data = await response.json() as { r: string; t: string };
-    const decoded = decodeJwtPayload(data.t);
+    let payload: unknown;
+    try {
+        payload = await response.json();
+    } catch (_) {
+        const cached = getCachedEndpoint();
+        if (cached) {
+            console.warn('Azure 认证端点响应无法解析，使用缓存 Token');
+            return cached;
+        }
+        resetTokenCache();
+        throw makeError('api', 'Azure 认证端点返回了非 JSON 数据');
+    }
+
+    if (!isTokenEndpoint(payload)) {
+        const cached = getCachedEndpoint();
+        if (cached) {
+            console.warn('Azure 认证端点响应格式异常，使用缓存 Token');
+            return cached;
+        }
+        resetTokenCache();
+        throw makeError('api', 'Azure 认证端点返回格式无效');
+    }
+
+    let decoded: Record<string, unknown>;
+    try {
+        decoded = decodeJwtPayload(payload.t);
+    } catch (_) {
+        const cached = getCachedEndpoint();
+        if (cached) {
+            console.warn('Azure 认证 Token 格式异常，使用缓存 Token');
+            return cached;
+        }
+        resetTokenCache();
+        throw makeError('api', 'Azure 认证 Token 格式无效');
+    }
+
     const exp = typeof decoded.exp === 'number' ? decoded.exp : 0;
 
-    tokenCache = { endpoint: data, token: data.t, expiredAt: exp };
-    return { region: data.r, token: data.t };
+    tokenCache = { endpoint: payload, token: payload.t, expiredAt: exp };
+    return { region: payload.r, token: payload.t };
 }
 
 /** 重置 Token 缓存，供异常恢复使用 */

@@ -459,7 +459,7 @@ function synthesizeOnce(params: SynthesisRequest, outputFormat: string, deadline
             }
             const activeSocket = socket;
             socket = undefined;
-            if (activeSocket && activeSocket.close) {
+            if (activeSocket && typeof activeSocket.close === 'function') {
                 try { activeSocket.close(); } catch (_) {}
             }
             chunks.length = 0;
@@ -491,7 +491,6 @@ function synthesizeOnce(params: SynthesisRequest, outputFormat: string, deadline
 
             socket = $websocket!.new({
                 url: buildWebSocketUrl(connectionId),
-                allowSelfSignedSSLCertificates: true,
                 timeoutInterval: 30,
                 header: buildWebSocketHeaders(muid),
             });

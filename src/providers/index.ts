@@ -38,16 +38,20 @@ export function setProviderOverrides(overrides: ProviderMap): void {
 /**
  * 解析最终使用的 Provider ID
  * @description 若 `providerId` 为空或未知则回退到 `'azure-cognitive'`；
- *   若为 `'openai-gateway'` 但未配置有效端点，也回退到 `'azure-cognitive'`。
+ *   若明确选择 `'openai-gateway'` 但未配置有效端点，则抛出配置错误，
+ *   避免静默切换到其他后端。
+ *
+ * @throws 当选择 OpenAI 兼容网关但端点为空或不是 HTTP(S) URL 时抛出错误
  */
 export function resolveProviderId(providerId: string | undefined, customEndpoint: string | undefined): ProviderId {
     if (!providerId || !VALID_PROVIDER_IDS.has(providerId as ProviderId)) {
         return 'azure-cognitive';
     }
     if (providerId === 'openai-gateway') {
-        return customEndpoint && customEndpoint.trim().indexOf('http') === 0
-            ? 'openai-gateway'
-            : 'azure-cognitive';
+        if (!customEndpoint || !/^https?:\/\//i.test(customEndpoint.trim())) {
+            throw makeError('api', '已选择 OpenAI 兼容网关，但网关地址为空或不是 HTTP(S) URL');
+        }
+        return 'openai-gateway';
     }
     return providerId as ProviderId;
 }

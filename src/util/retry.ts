@@ -8,6 +8,20 @@ import { delay } from '../util/async';
  * 可自定义重试条件，默认对常见可恢复错误（HTTP 429/5xx、超时、连接重置）进行重试。
  */
 
+/** 网络层错误中可用于重试判断的附加字段 */
+type RetriableError = Error & {
+    statusCode?: number;
+    code?: unknown;
+    debugMessage?: unknown;
+    cause?: unknown;
+};
+
+/** 超时错误的常见文案和原生错误码 */
+const TIMEOUT_RE = /(?:timed?\s*out|timeout|ETIMEDOUT|NSURLErrorDomain\s+Code\s*=\s*-1001)/i;
+
+/** 连接重置/网络中断错误 */
+const CONNECTION_RESET_RE = /(?:ECONNRESET|ECONNREFUSED|EPIPE|network connection was lost)/i;
+
 /**
  * 重试配置选项。
  */
@@ -33,10 +47,10 @@ export interface RetryOptions {
  * 若不存在则回退到错误消息字符串匹配。
  *
  * 以下情况视为可重试：
- * - 错误对象携带 `statusCode` 且为 429 或 5xx；
+ * - 错误对象携带 `statusCode` 且为 408、425、429 或 5xx；
  * - 错误消息中包含 HTTP 状态码：429（限流）、500、502、503、504；
- * - 错误消息中包含 `'timeout'`（请求超时）；
- * - 错误消息中包含 `'ECONNRESET'`（连接被对端重置）；
+ * - 错误消息、debugMessage 或 cause 中包含超时文案/原生超时码；
+ * - 错误消息、debugMessage 或 cause 中包含连接重置类错误；
  * - 非 Error 实例的异常（可能是网络层原始错误）。
  *
  * @param error - 捕获到的错误
@@ -44,16 +58,57 @@ export interface RetryOptions {
  */
 const DEFAULT_RETRY_ON = (error: unknown): boolean => {
     if (!(error instanceof Error)) return true;
-    const err = error as Error & { statusCode?: number };
+    const err = error as RetriableError;
     if (typeof err.statusCode === 'number') {
-        return err.statusCode === 429 || (err.statusCode >= 500 && err.statusCode < 600);
+        return err.statusCode === 408
+            || err.statusCode === 425
+            || err.statusCode === 429
+            || (err.statusCode >= 500 && err.statusCode < 600);
     }
-    const msg = error.message || '';
-    return /(?:^|\D)(429)(?:\D|$)/.test(msg)
-        || /(?:^|\D)(5\d{2})(?:\D|$)/.test(msg)
-        || msg.indexOf('timeout') >= 0
-        || msg.indexOf('ECONNRESET') >= 0;
+    const text = collectErrorText(err);
+    return /(?:^|\D)(429)(?:\D|$)/.test(text)
+        || /(?:^|\D)(5\d{2})(?:\D|$)/.test(text)
+        || TIMEOUT_RE.test(text)
+        || CONNECTION_RESET_RE.test(text);
 };
+
+/**
+ * 汇总错误对象中的可读文本和原生错误字段
+ *
+ * @param error - 捕获到的错误
+ * @returns 用于重试分类的文本
+ */
+function collectErrorText(error: RetriableError): string {
+    const parts = [error.message || ''];
+    collectErrorValue(parts, error.code);
+    collectErrorValue(parts, error.debugMessage);
+    collectErrorValue(parts, error.cause);
+    return parts.join(' ');
+}
+
+/**
+ * 从错误附属值中提取常用描述字段
+ *
+ * @param parts - 输出文本片段
+ * @param value - 原始附属值
+ */
+function collectErrorValue(parts: string[], value: unknown): void {
+    if (value == null) return;
+    if (typeof value === 'string' || typeof value === 'number') {
+        parts.push(String(value));
+        return;
+    }
+    if (typeof value !== 'object') return;
+
+    const record = value as Record<string, unknown>;
+    const keys = ['message', 'debugMessage', 'domain', 'code'];
+    for (let i = 0; i < keys.length; i++) {
+        const item = record[keys[i]];
+        if (typeof item === 'string' || typeof item === 'number') {
+            parts.push(String(item));
+        }
+    }
+}
 
 /**
  * 带指数退避的异步重试执行器。
