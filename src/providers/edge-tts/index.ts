@@ -14,7 +14,8 @@
  * 重试策略：
  * 新端点 `api.msedgeservices.com` 会**间歇性**以 HTTP 429 拒绝 WebSocket 握手
  * （2026-10-28 实测成功率约 50%~85%，响应体为空且没有 `Retry-After`），
- * 因此连接层失败按指数退避重试，见 {@link MAX_ATTEMPTS}。
+ * 因此快速失败按 500ms 起步的指数退避重试，见 {@link MAX_ATTEMPTS}；
+ * 慢握手超时最多再试一次，避免短文本长时间等待。
  * 服务端明确拒绝的请求（如 `Unsupported voice`）不重试。
  */
 
@@ -32,6 +33,7 @@ import {
 import {concatBytes} from '../../util/bytes';
 import {extractAudioPayload} from './frame';
 import {EdgeReplayCache} from './replay';
+import {computeTtsTimeoutMs} from '../../core/tts-timeout';
 
 /**
  * 默认音频输出格式
@@ -40,42 +42,51 @@ import {EdgeReplayCache} from './replay';
 const DEFAULT_OUTPUT_FORMAT = 'audio-24khz-96kbitrate-mono-mp3';
 
 /**
- * 单次 TTS 请求总时限（秒）
- * @description Bob 默认 TTS 超时为 60 秒；预留 5 秒用于音频编码和完成回调，
- *   避免插件在宿主已经放弃请求后才返回迟到的成功结果。
- */
-const REQUEST_TIMEOUT_SEC = 55;
-
-/** 单次 TTS 请求总时限（毫秒） */
-const REQUEST_TIMEOUT_MS = REQUEST_TIMEOUT_SEC * 1000;
-
-/**
- * 握手超时时间（毫秒）
- * @description 超过该时长仍未触发 `listenOpen` 则判定本次连接失败并进入重试，
- *   避免握手阶段丢事件时一直挂到 Bob 的插件超时。
- */
-const CONNECT_TIMEOUT_MS = 10000;
-
-/**
  * 最大尝试次数（含首次）
  * @description 实测 429 极少连续出现 3 次以上，4 次尝试成功率已足够高；
- *   同时把最坏等待控制在"最多 4 次握手 + 约 1.4 秒退避"的量级。
+ *   同时把最坏等待控制在"最多 4 次握手 + 约 3.5~5 秒退避"的量级。
  */
 const MAX_ATTEMPTS = 4;
 
 /**
  * 重试基础退避时长（毫秒）
- * @description 第 n 次重试等待 `RETRY_BASE_DELAY_MS × 2^(n-1)`，另叠加 0~100ms 抖动，
+ * @description 第 n 次重试等待 `RETRY_BASE_DELAY_MS × 2^(n-1)`，另叠加 0~500ms 抖动，
  *   避免同一时刻的多个请求同步重试再次撞上限流。
  */
-const RETRY_BASE_DELAY_MS = 200;
+const RETRY_BASE_DELAY_MS = 500;
 
 /**
- * 单次尝试耗时上限（毫秒）
- * @description 单次尝试已耗时超过该值时不再重试，避免异常缓慢的连接或合成过程
- *   耗尽整次请求的剩余预算。
+ * 重试抖动上限（毫秒）
+ * @description 在指数退避基础上额外叠加 0~500ms 随机等待，降低并发请求同步重试的概率。
  */
-const RETRY_ELAPSED_LIMIT_MS = 15000;
+const RETRY_JITTER_MS = 500;
+
+/**
+ * 快速失败判定阈值（毫秒）
+ * @description 耗时超过该值的非握手超时失败不再重试，避免慢请求耗尽预算。
+ */
+const FAST_RETRY_MAX_MS = 5000;
+
+/**
+ * 重试前必须保留的最小尝试预算（毫秒）
+ * @description 剩余预算不足时直接返回错误，避免等到宿主超时才给出结果。
+ */
+const MIN_RETRY_ATTEMPT_MS = 1000;
+
+/**
+ * 握手超时允许触发的最大重试次数
+ * @description 握手迟迟不完成通常意味着网络或服务端异常，最多再试一次。
+ */
+const MAX_CONNECT_TIMEOUT_RETRIES = 1;
+
+/** 动态握手超时的下限（毫秒） */
+const MIN_CONNECT_TIMEOUT_MS = 4000;
+
+/** 动态握手超时的上限（毫秒） */
+const MAX_CONNECT_TIMEOUT_MS = 6000;
+
+/** WebSocket 自身超时上限（秒） */
+const MAX_SOCKET_TIMEOUT_SEC = 30;
 
 /**
  * 成功音频的内存重放时长（毫秒）
@@ -128,6 +139,8 @@ type EdgeError = Error & {
     retryable?: boolean;
     /** 是否为服务端限流（HTTP 429） */
     rateLimited?: boolean;
+    /** 是否为握手超时 */
+    connectTimedOut?: boolean;
 };
 
 /** WebSocket 回调错误的归一化信息 */
@@ -350,10 +363,17 @@ function classifySocketFailure(info: SocketErrorInfo): SocketFailureClassificati
  * @param rateLimited - 是否为服务端限流
  * @returns 可被重试逻辑识别的错误对象
  */
-function makeEdgeError(message: string, detail: string, retryable: boolean, rateLimited: boolean): EdgeError {
+function makeEdgeError(
+    message: string,
+    detail: string,
+    retryable: boolean,
+    rateLimited: boolean,
+    connectTimedOut = false,
+): EdgeError {
     const err = makeError('api', message, detail) as EdgeError;
     err.retryable = retryable;
     err.rateLimited = rateLimited;
+    err.connectTimedOut = connectTimedOut;
     return err;
 }
 
@@ -368,13 +388,24 @@ function remainingMs(deadline: number): number {
 }
 
 /**
+ * 计算本次请求允许的握手超时
+ *
+ * @param budgetMs - 整次请求的总预算
+ * @returns 4~6 秒之间的握手超时（毫秒）
+ */
+function computeConnectTimeoutMs(budgetMs: number): number {
+    return Math.round(Math.max(MIN_CONNECT_TIMEOUT_MS, Math.min(MAX_CONNECT_TIMEOUT_MS, budgetMs * 0.45)));
+}
+
+/**
  * 构造请求总时限已耗尽的错误
  *
+ * @param timeoutSec - 本次请求的实际预算（秒）
  * @returns 不可重试的超时错误
  */
-function makeRequestTimeoutError(): EdgeError {
+function makeRequestTimeoutError(timeoutSec: number): EdgeError {
     return makeEdgeError(
-        `Edge TTS 请求超时（${REQUEST_TIMEOUT_SEC}s）`,
+        `Edge TTS 请求超时（${timeoutSec}s）`,
         'request timeout',
         false,
         false,
@@ -430,15 +461,22 @@ function logAttemptFailure(attempt: number, err: EdgeError, retrying: boolean): 
  * @param params - 语音合成请求参数
  * @param outputFormat - 已校验的音频输出格式
  * @param deadline - 整次 TTS 请求的统一截止时间戳
+ * @param budgetMs - 整次 TTS 请求的总预算
  * @returns MP3 格式的音频字节数组
  */
-function synthesizeOnce(params: SynthesisRequest, outputFormat: string, deadline: number): Promise<number[]> {
+function synthesizeOnce(
+    params: SynthesisRequest,
+    outputFormat: string,
+    deadline: number,
+    budgetMs: number,
+): Promise<number[]> {
     return new Promise<number[]>((resolve, reject) => {
         if (remainingMs(deadline) <= 0) {
-            reject(makeRequestTimeoutError());
+            reject(makeRequestTimeoutError(Math.max(1, Math.ceil(budgetMs / 1000))));
             return;
         }
 
+        const timeoutSec = Math.max(1, Math.ceil(budgetMs / 1000));
         const requestId = createConnectionId();
         const connectionId = createConnectionId();
         const muid = createConnectionId();
@@ -476,14 +514,20 @@ function synthesizeOnce(params: SynthesisRequest, outputFormat: string, deadline
             resolve(bytes!);
         }
 
-        function fail(message: string, detail: string, retryable: boolean, rateLimited = false): void {
-            done(makeEdgeError(message, detail, retryable, rateLimited));
+        function fail(
+            message: string,
+            detail: string,
+            retryable: boolean,
+            rateLimited = false,
+            connectTimedOut = false,
+        ): void {
+            done(makeEdgeError(message, detail, retryable, rateLimited, connectTimedOut));
         }
 
         try {
             deadlineTimer = setTimeout(() => {
                 fail(
-                    `Edge TTS 请求超时（${REQUEST_TIMEOUT_SEC}s）`,
+                    `Edge TTS 请求超时（${timeoutSec}s）`,
                     'request timeout',
                     false,
                 );
@@ -491,15 +535,20 @@ function synthesizeOnce(params: SynthesisRequest, outputFormat: string, deadline
 
             socket = $websocket!.new({
                 url: buildWebSocketUrl(connectionId),
-                timeoutInterval: 30,
+                timeoutInterval: Math.max(1, Math.min(MAX_SOCKET_TIMEOUT_SEC, timeoutSec)),
                 header: buildWebSocketHeaders(muid),
             });
 
-            const connectBudgetMs = Math.min(CONNECT_TIMEOUT_MS, remainingMs(deadline));
+            const connectBudgetMs = Math.max(
+                1,
+                Math.min(computeConnectTimeoutMs(budgetMs), remainingMs(deadline)),
+            );
             connectTimer = setTimeout(() => {
                 fail(
                     `Edge TTS 连接超时（${Math.ceil(connectBudgetMs / 1000)}s 内未建立连接）`,
                     'connect timeout',
+                    true,
+                    false,
                     true,
                 );
             }, connectBudgetMs);
@@ -531,7 +580,7 @@ function synthesizeOnce(params: SynthesisRequest, outputFormat: string, deadline
                 if (String(message).indexOf('Path:turn.end') >= 0) {
                     if (remainingMs(deadline) <= 0) {
                         fail(
-                            `Edge TTS 请求超时（${REQUEST_TIMEOUT_SEC}s）`,
+                            `Edge TTS 请求超时（${timeoutSec}s）`,
                             'request timeout',
                             false,
                         );
@@ -592,8 +641,8 @@ function synthesizeOnce(params: SynthesisRequest, outputFormat: string, deadline
 
 /**
  * 执行带重试的 Edge TTS 合成
- * @description 所有尝试共享 {@link REQUEST_TIMEOUT_MS} 截止时间；失败且错误可重试时，
- *   按指数退避等待后再次尝试，最多 {@link MAX_ATTEMPTS} 次。
+ * @description 所有尝试共享按文本长度计算的截止时间。快速失败按 500ms 起步的
+ *   指数退避重试，最多 {@link MAX_ATTEMPTS} 次；慢失败和握手超时最多再试一次。
  *
  * @param params - 语音合成请求参数
  * @param outputFormat - 已解析的音频输出格式
@@ -601,44 +650,52 @@ function synthesizeOnce(params: SynthesisRequest, outputFormat: string, deadline
  * @throws 当重试后仍失败或请求超时时抛出错误
  */
 async function synthesizeWithRetry(params: SynthesisRequest, outputFormat: string): Promise<number[]> {
-    const deadline = Date.now() + REQUEST_TIMEOUT_MS;
+    const budgetMs = computeTtsTimeoutMs(params.text, params.rate);
+    const timeoutSec = Math.max(1, Math.ceil(budgetMs / 1000));
+    const deadline = Date.now() + budgetMs;
     let attempts = 0;
+    let connectTimeoutRetries = 0;
     let last: EdgeError | undefined;
 
     while (attempts < MAX_ATTEMPTS) {
         if (remainingMs(deadline) <= 0) {
-            last = makeRequestTimeoutError();
+            last = makeRequestTimeoutError(timeoutSec);
             break;
         }
 
         attempts++;
         const startedAt = Date.now();
         try {
-            return await synthesizeOnce(params, outputFormat, deadline);
+            return await synthesizeOnce(params, outputFormat, deadline, budgetMs);
         } catch (raw) {
             const err = toEdgeError(raw);
             last = err;
             if (remainingMs(deadline) <= 0) {
-                last = makeRequestTimeoutError();
+                last = makeRequestTimeoutError(timeoutSec);
                 logAttemptFailure(attempts, last, false);
                 break;
             }
             const elapsed = Date.now() - startedAt;
+            const waitMs = RETRY_BASE_DELAY_MS * Math.pow(2, attempts - 1)
+                + Math.floor(Math.random() * RETRY_JITTER_MS);
+            const slowFailure = elapsed >= FAST_RETRY_MAX_MS && !err.connectTimedOut;
+            const connectRetryExhausted = !!err.connectTimedOut
+                && connectTimeoutRetries >= MAX_CONNECT_TIMEOUT_RETRIES;
+            const enoughBudget = waitMs + MIN_RETRY_ATTEMPT_MS <= remainingMs(deadline);
             const retrying = err.retryable !== false
                 && attempts < MAX_ATTEMPTS
-                && elapsed < RETRY_ELAPSED_LIMIT_MS;
+                && !slowFailure
+                && !connectRetryExhausted
+                && enoughBudget;
             logAttemptFailure(attempts, err, retrying);
             if (!retrying) break;
 
-            const waitMs = RETRY_BASE_DELAY_MS * Math.pow(2, attempts - 1) + Math.floor(Math.random() * 100);
-            if (waitMs >= remainingMs(deadline)) {
-                await delay(remainingMs(deadline));
-                last = makeRequestTimeoutError();
-                break;
+            if (err.connectTimedOut) {
+                connectTimeoutRetries++;
             }
             await delay(waitMs);
             if (remainingMs(deadline) <= 0) {
-                last = makeRequestTimeoutError();
+                last = makeRequestTimeoutError(timeoutSec);
                 break;
             }
         }
