@@ -8,10 +8,11 @@ import { VALID_PROVIDER_IDS } from '../types';
 import { makeError } from '../util/error';
 import { normalizeBytes } from '../util/bytes';
 import { looksLikeAudioBytes } from '../core/audio';
+import { AudioCache } from '../core/audio-cache';
 import { synthesizeViaAzureCognitive } from './azure-cognitive';
 import { synthesizeViaAzureTrial } from './azure-trial';
 import { synthesizeViaEdgeTts } from './edge-tts';
-import { synthesizeViaOpenAiGateway } from './openai-gateway';
+import { resolveOpenAiSpeechEndpoint, synthesizeViaOpenAiGateway } from './openai-gateway';
 
 /** Provider 映射表类型，用于测试注入自定义实现 */
 export type ProviderMap = Partial<Record<ProviderId, SynthesisProvider>>;
@@ -26,6 +27,49 @@ const defaultProviders: Record<ProviderId, SynthesisProvider> = {
 
 /** Provider 覆盖映射，供测试注入自定义实现 */
 let _providerOverrides: ProviderMap = {};
+
+/** 成功音频缓存时长（毫秒） */
+const AUDIO_CACHE_TTL_MS = 5 * 60 * 1000;
+
+/** 成功音频缓存总字节上限 */
+const AUDIO_CACHE_MAX_TOTAL_BYTES = 16 * 1024 * 1024;
+
+/** 单条音频进入缓存的最大字节数 */
+const AUDIO_CACHE_MAX_ENTRY_BYTES = 8 * 1024 * 1024;
+
+/** 最多保留的缓存条目数 */
+const AUDIO_CACHE_MAX_ENTRIES = 10;
+
+/** 所有 Provider 共用的音频缓存 */
+const audioCache = new AudioCache(
+    AUDIO_CACHE_TTL_MS,
+    AUDIO_CACHE_MAX_TOTAL_BYTES,
+    AUDIO_CACHE_MAX_ENTRY_BYTES,
+    AUDIO_CACHE_MAX_ENTRIES,
+);
+
+/**
+ * 构造音频缓存 key
+ * @description 只纳入实际影响合成结果的参数；自定义端点仅对 OpenAI 兼容网关生效。
+ *
+ * @param request - 已解析 Provider 的合成请求
+ * @param providerId - 最终使用的 Provider
+ * @returns 稳定的缓存 key
+ */
+function buildCacheKey(request: SynthesisRequest, providerId: ProviderId): string {
+    return JSON.stringify([
+        providerId,
+        providerId === 'openai-gateway' ? resolveOpenAiSpeechEndpoint(request.customEndpoint) : '',
+        request.text,
+        request.locale,
+        request.voice,
+        request.rate,
+        request.pitch,
+        request.volume,
+        request.style,
+        request.outputFormat,
+    ]);
+}
 
 /**
  * 设置 Provider 覆盖映射
@@ -70,12 +114,18 @@ export async function synthesizeWithProvider(
         throw makeError('api', `未找到 TTS Provider：${providerId}`);
     }
 
-    const bytes = await normalizeBytes(await provider({ ...request, providerId }));
-    if (bytes.length === 0) {
-        throw makeError('api', '后端返回的音频数据为空');
-    }
-    if (providerId === 'openai-gateway' && !looksLikeAudioBytes(bytes)) {
-        throw makeError('api', '自建网关没有返回可播放音频，请确认填写的是 /v1/audio/speech 完整 URL');
-    }
-    return bytes;
+    const resolvedRequest: SynthesisRequest = { ...request, providerId };
+    return audioCache.run(
+        buildCacheKey(resolvedRequest, providerId),
+        async () => {
+            const bytes = await normalizeBytes(await provider(resolvedRequest));
+            if (bytes.length === 0) {
+                throw makeError('api', '后端返回的音频数据为空');
+            }
+            if (providerId === 'openai-gateway' && !looksLikeAudioBytes(bytes)) {
+                throw makeError('api', '自建网关没有返回可播放音频，请确认填写的是 /v1/audio/speech 完整 URL');
+            }
+            return bytes;
+        },
+    );
 }
