@@ -9,7 +9,7 @@
     "typecheck": "tsc --noEmit && tsc -p tsconfig.test.json --noEmit",
     "test": "node scripts/test.js",
     "clean": "rm -rf dist release",
-    "build": "pnpm run clean && pnpm run typecheck && node scripts/build.js",
+    "build": "pnpm run clean && pnpm run typecheck && pnpm run test && node scripts/build.js",
     "changelog": "conventional-changelog -p angular -i CHANGELOG.md -s"
   },
   "commitlint": {

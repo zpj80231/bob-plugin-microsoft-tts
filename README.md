@@ -116,8 +116,9 @@ A：Edge TTS 免费稳定，适合日常使用，但不支持情感风格；Azur
 
 ```bash
 pnpm install
-pnpm run typecheck   # 类型检查
-pnpm run build       # 构建产物
+pnpm run typecheck   # 类型检查（含测试代码）
+pnpm test            # 运行单元测试
+pnpm run build       # 类型检查 + 测试 + 构建产物
 pnpm run clean       # 清理构建产物
 ```
 
