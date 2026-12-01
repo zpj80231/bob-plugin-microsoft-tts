@@ -6,7 +6,8 @@
   "type": "module",
   "packageManager": "pnpm@10.28.2",
   "scripts": {
-    "typecheck": "tsc --noEmit",
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.test.json --noEmit",
+    "test": "node scripts/test.js",
     "clean": "rm -rf dist release",
     "build": "pnpm run clean && pnpm run typecheck && node scripts/build.js",
     "changelog": "conventional-changelog -p angular -i CHANGELOG.md -s"

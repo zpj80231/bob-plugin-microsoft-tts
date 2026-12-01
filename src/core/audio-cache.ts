@@ -172,5 +172,11 @@ export class AudioCache {
             this.expiryTimer = undefined;
             this.scheduleExpiry();
         }, Math.max(0, nextExpiry - Date.now()));
+        // Node 环境（测试）下 unref 定时器，避免空缓存拖住进程退出；
+        // Bob 的 JavaScriptCore 定时器没有该方法，安全跳过。
+        const timer = this.expiryTimer as { unref?: () => void };
+        if (typeof timer.unref === 'function') {
+            timer.unref();
+        }
     }
 }
