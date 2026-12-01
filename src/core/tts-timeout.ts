@@ -75,12 +75,14 @@ export function estimateSpeechUnits(text: string): number {
 }
 
 /**
- * 解析 Azure SSML 的语速百分比
+ * 解析 Azure SSML 的语速百分比为倍率
+ * @description 供超时估算与 OpenAI 兼容网关的 speed 参数共用，
+ *   避免两处各自解析产生不一致。
  *
  * @param rate - 语速字符串，如 `'+50%'`、`'-20%'`
  * @returns 语速倍率，无法解析时返回 `1`
  */
-function parseRateMultiplier(rate: string | undefined): number {
+export function parseRateMultiplier(rate: string | undefined): number {
     if (typeof rate !== 'string') return 1;
     const match = rate.match(/^([+-])(\d{1,3})%$/);
     if (!match) return 1;

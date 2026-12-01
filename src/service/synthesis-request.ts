@@ -27,7 +27,7 @@ export function resolveLocale(lang: string): Locale {
     return locale;
 }
 
-/** 从 Bob 选项中读取 Provider 标识，未知值回退到 `'azure-cognitive'` */
+/** 从 Bob 选项中读取 Provider 标识，未知值回退到默认 Provider */
 export function readProviderOption(options: OptionBag): ProviderId {
     const raw = readOption(options, 'provider') || undefined;
     const customEndpoint = (readOption(options, 'ttsEndpoint') || '').trim();
@@ -46,8 +46,7 @@ export function readProviderOption(options: OptionBag): ProviderId {
  *   - `rate` / `pitch` / `volume`：从选项中读取，默认值分别为 `'+0%'` / `'+0Hz'` / `'+0%'`；
  *   - `style`：从选项中读取，默认为 `'general'`；
  *   - `outputFormat`：从选项中读取，默认为 `'audio-24khz-48kbitrate-mono-mp3'`；
- *   - `customEndpoint`：从 `'ttsEndpoint'` 选项中读取并去除首尾空白；
- *   - `apiKey`：从 `'apiKey'` 选项中读取并去除首尾空白。
+ *   - `customEndpoint`：从 `'ttsEndpoint'` 选项中读取并去除首尾空白。
  *
  * @param query - Bob 传入的查询对象，包含待合成文本和语种
  * @param options - Bob 运行时选项包，提供用户配置项的读取能力

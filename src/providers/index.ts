@@ -14,9 +14,6 @@ import { synthesizeViaAzureTrial } from './azure-trial';
 import { synthesizeViaEdgeTts } from './edge-tts';
 import { resolveOpenAiSpeechEndpoint, synthesizeViaOpenAiGateway } from './openai-gateway';
 
-/** Provider 映射表类型，用于测试注入自定义实现 */
-export type ProviderMap = Partial<Record<ProviderId, SynthesisProvider>>;
-
 /** 默认 Provider 注册表 */
 const defaultProviders: Record<ProviderId, SynthesisProvider> = {
     'azure-cognitive': synthesizeViaAzureCognitive,
@@ -24,9 +21,6 @@ const defaultProviders: Record<ProviderId, SynthesisProvider> = {
     'azure-trial': synthesizeViaAzureTrial,
     'openai-gateway': synthesizeViaOpenAiGateway,
 };
-
-/** Provider 覆盖映射，供测试注入自定义实现 */
-let _providerOverrides: ProviderMap = {};
 
 /** 成功音频缓存时长（毫秒） */
 const AUDIO_CACHE_TTL_MS = 5 * 60 * 1000;
@@ -60,7 +54,9 @@ function buildCacheKey(request: SynthesisRequest, providerId: ProviderId): strin
     return JSON.stringify([
         providerId,
         providerId === 'openai-gateway' ? resolveOpenAiSpeechEndpoint(request.customEndpoint) : '',
-        request.text,
+        // 各 Provider 合成前都会 trim 文本，key 必须同样归一化，
+        // 否则 "你好" 与 "你好 " 会各存一份相同音频。
+        request.text.trim(),
         request.locale,
         request.voice,
         request.rate,
@@ -72,16 +68,15 @@ function buildCacheKey(request: SynthesisRequest, providerId: ProviderId): strin
 }
 
 /**
- * 设置 Provider 覆盖映射
- * @description 供测试注入自定义 Provider 实现，覆盖默认注册表中的 Provider。
+ * 默认 Provider
+ * @description 配置缺失或非法时的兜底值。与 `info.json` 中 `provider` 的默认值保持一致，
+ *   避免 `$option` 未注入时意外落到需要签名的 Azure 认知服务。
  */
-export function setProviderOverrides(overrides: ProviderMap): void {
-    _providerOverrides = overrides;
-}
+const DEFAULT_PROVIDER_ID: ProviderId = 'edge-tts';
 
 /**
  * 解析最终使用的 Provider ID
- * @description 若 `providerId` 为空或未知则回退到 `'azure-cognitive'`；
+ * @description 若 `providerId` 为空或未知则回退到 {@link DEFAULT_PROVIDER_ID}；
  *   若明确选择 `'openai-gateway'` 但未配置有效端点，则抛出配置错误，
  *   避免静默切换到其他后端。
  *
@@ -89,7 +84,7 @@ export function setProviderOverrides(overrides: ProviderMap): void {
  */
 export function resolveProviderId(providerId: string | undefined, customEndpoint: string | undefined): ProviderId {
     if (!providerId || !VALID_PROVIDER_IDS.has(providerId as ProviderId)) {
-        return 'azure-cognitive';
+        return DEFAULT_PROVIDER_ID;
     }
     if (providerId === 'openai-gateway') {
         if (!customEndpoint || !/^https?:\/\//i.test(customEndpoint.trim())) {
@@ -109,7 +104,7 @@ export async function synthesizeWithProvider(
     request: SynthesisRequest,
 ): Promise<number[]> {
     const providerId = resolveProviderId(request.providerId, request.customEndpoint);
-    const provider = _providerOverrides[providerId] || defaultProviders[providerId];
+    const provider = defaultProviders[providerId];
     if (!provider) {
         throw makeError('api', `未找到 TTS Provider：${providerId}`);
     }

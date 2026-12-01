@@ -7,12 +7,16 @@
  * 当缓存总字节数超过上限时，按最近最少使用顺序淘汰。
  */
 
-/** 缓存条目 */
+/**
+ * 缓存条目
+ * @description 音频以 `Uint8Array` 存储：JavaScriptCore 中 `number[]` 每元素占 8 字节，
+ *   而字节数据只需 1 字节，长期驻留的缓存用 `Uint8Array` 可将内存占用降到约 1/8。
+ */
 interface AudioCacheEntry {
     /** 请求身份 */
     key: string;
     /** 音频字节 */
-    bytes: number[];
+    bytes: Uint8Array;
     /** 最近一次写入或命中后的过期时间戳 */
     expiresAt: number;
 }
@@ -22,7 +26,7 @@ interface AudioCacheEntry {
  */
 export class AudioCache {
     private readonly entries = new Map<string, AudioCacheEntry>();
-    private readonly pending = new Map<string, Promise<number[]>>();
+    private readonly pending = new Map<string, Promise<Uint8Array>>();
     private totalBytes = 0;
     private expiryTimer: ReturnType<typeof setTimeout> | undefined;
 
@@ -48,22 +52,28 @@ export class AudioCache {
      */
     run(key: string, synthesize: () => Promise<number[]>): Promise<number[]> {
         const cached = this.read(key);
-        if (cached) return Promise.resolve(cached);
+        if (cached) return Promise.resolve(Array.from(cached));
 
         const inflight = this.pending.get(key);
-        if (inflight) return inflight;
+        if (inflight) return inflight.then((bytes) => Array.from(bytes));
 
+        // 先登记 in-flight，再发起合成：同一 tick 内的并发请求能命中 pending，
+        // 避免同时发起多次相同请求。用 Promise.resolve().then 包裹，
+        // 确保 synthesize 同步抛错时也走 reject 路径。
         const operation = Promise.resolve()
             .then(synthesize)
             .then((bytes) => {
-                this.retain(key, bytes);
-                return bytes;
+                // 只转换一次：同一份 Uint8Array 既用于缓存也用于返回，
+                // 避免对大音频做两次全量拷贝。
+                const stored = Uint8Array.from(bytes);
+                this.retain(key, stored);
+                return stored;
             })
             .finally(() => {
                 this.pending.delete(key);
             });
         this.pending.set(key, operation);
-        return operation;
+        return operation.then((bytes) => Array.from(bytes));
     }
 
     /**
@@ -72,7 +82,7 @@ export class AudioCache {
      * @param key - 请求身份
      * @returns 命中的音频字节，未命中时为 `undefined`
      */
-    private read(key: string): number[] | undefined {
+    private read(key: string): Uint8Array | undefined {
         const entry = this.entries.get(key);
         if (!entry) return undefined;
         if (Date.now() >= entry.expiresAt) {
@@ -95,7 +105,7 @@ export class AudioCache {
      * @param key - 请求身份
      * @param bytes - 音频字节
      */
-    private retain(key: string, bytes: number[]): void {
+    private retain(key: string, bytes: Uint8Array): void {
         if (bytes.length === 0
             || bytes.length > this.maxEntryBytes
             || bytes.length > this.maxTotalBytes

@@ -3,48 +3,11 @@
  * @description Bob 插件全局类型定义。
  *
  * 集中定义所有跨模块共享的接口和类型别名，包括：
- * - Bob 运行时 HTTP 请求/响应类型
  * - Bob 查询输入类型
  * - 错误与结果回调类型
  * - TTS 合成参数与请求类型
  * - 语言和 Provider 标识类型
  */
-
-/**
- * Bob `$http.request()` 的请求选项。
- *
- * @property method - HTTP 方法，如 `'GET'`、`'POST'`
- * @property url - 请求 URL
- * @property header - 可选的请求头键值对
- * @property body - 可选的请求体，支持字符串或 JSON 对象
- * @property timeout - 可选的超时时间（毫秒）
- * @property handler - 响应回调函数，接收 `BobHttpResponse` 参数
- */
-export interface BobHttpRequestOptions {
-    method: string;
-    url: string;
-    header?: Record<string, string>;
-    body?: string | Record<string, unknown>;
-    timeout?: number;
-    handler: (resp: BobHttpResponse) => void;
-}
-
-/**
- * Bob `$http.request()` 的响应对象。
- *
- * @property response - 可选的响应元信息
- * @property response.statusCode - HTTP 状态码
- * @property response.headers - 响应头键值对
- * @property data - 可选的已解析响应数据（通常为 JSON 对象或字符串）
- * @property rawData - 可选的原始响应数据（Bob 内部类型，可能为 Blob shim 等）
- * @property error - 可选的请求错误信息
- */
-export interface BobHttpResponse {
-    response?: { statusCode?: number; headers?: Record<string, string> };
-    data?: unknown;
-    rawData?: unknown;
-    error?: unknown;
-}
 
 /**
  * Bob 插件查询输入，由 Bob 主程序传入。

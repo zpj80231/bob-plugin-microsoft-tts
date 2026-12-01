@@ -8,7 +8,7 @@
   "scripts": {
     "typecheck": "tsc --noEmit",
     "clean": "rm -rf dist release",
-    "build": "pnpm run clean && node scripts/build.js",
+    "build": "pnpm run clean && pnpm run typecheck && node scripts/build.js",
     "changelog": "conventional-changelog -p angular -i CHANGELOG.md -s"
   },
   "commitlint": {
@@ -19,6 +19,7 @@
   "devDependencies": {
     "@commitlint/cli": "^21.0.1",
     "@commitlint/config-conventional": "^21.0.1",
+    "@types/node": "^24.19.4",
     "adm-zip": "^0.5.17",
     "conventional-changelog": "^7.2.0",
     "esbuild": "^0.28.0",

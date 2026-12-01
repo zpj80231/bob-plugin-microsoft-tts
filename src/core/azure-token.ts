@@ -34,6 +34,13 @@ interface CachedToken {
 let tokenCache: CachedToken = { endpoint: null, token: null, expiredAt: null };
 
 /**
+ * 正在进行的 Token 获取请求
+ * @description 令牌过期瞬间，长文本分块的多个并发请求会同时触发刷新；
+ *   共享同一个 Promise，避免重复签名和重复请求认证端点。
+ */
+let pendingTokenRequest: Promise<AzureEndpoint> | null = null;
+
+/**
  * 判断值是否为有效的 Azure 端点响应
  *
  * @param value - 解析后的响应体
@@ -163,6 +170,22 @@ export async function getAzureEndpoint(): Promise<AzureEndpoint> {
         return { region: tokenCache.endpoint!.r, token: tokenCache.token };
     }
 
+    // 并发请求共享同一次刷新，避免重复签名和重复请求认证端点。
+    if (!pendingTokenRequest) {
+        pendingTokenRequest = fetchAzureEndpoint().finally(() => {
+            pendingTokenRequest = null;
+        });
+    }
+    return pendingTokenRequest;
+}
+
+/**
+ * 请求并校验 Azure 认证端点，成功后写入 Token 缓存。
+ *
+ * @returns Azure 端点区域和认证令牌
+ * @throws 当获取端点失败且无缓存可用时抛出错误
+ */
+async function fetchAzureEndpoint(): Promise<AzureEndpoint> {
     const signature = await sign(ENDPOINT_URL);
     const clientId = randomHex32();
 
@@ -237,4 +260,5 @@ export async function getAzureEndpoint(): Promise<AzureEndpoint> {
 /** 重置 Token 缓存，供异常恢复使用 */
 export function resetTokenCache(): void {
     tokenCache = { endpoint: null, token: null, expiredAt: null };
+    pendingTokenRequest = null;
 }

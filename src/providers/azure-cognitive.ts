@@ -11,6 +11,7 @@ import { delay } from '../util/async';
 import { buildSsml } from '../core/ssml';
 import { getAzureEndpoint } from '../core/azure-token';
 import { splitText } from '../core/text-split';
+import { computeTtsTimeoutMs } from '../core/tts-timeout';
 import { withRetry } from '../util/retry';
 import { USER_AGENT } from '../config';
 
@@ -45,6 +46,7 @@ async function fetchAudioChunk(params: SynthesisRequest): Promise<number[]> {
             'X-Microsoft-OutputFormat': params.outputFormat,
         },
         body: ssml,
+        timeout: computeTtsTimeoutMs(params.text, params.rate),
     });
 
     if (!response.ok) {

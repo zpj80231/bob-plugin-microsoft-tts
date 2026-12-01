@@ -297,6 +297,18 @@ function pickBytes(resp) {
     return null;
 }
 
+/**
+ * 把标准 fetch 的毫秒级 timeout 转换为 Bob `$http.request` 的秒级超时。
+ *
+ * 标准 fetch 的 `timeout` 单位为毫秒，Bob 的 `$http.request` 为秒。
+ * 未提供或非法时回退到 30 秒，避免调用方漏传导致请求无限等待。
+ */
+function toBobTimeoutSeconds(timeoutMs) {
+    var seconds = Number(timeoutMs) / 1000;
+    if (!isFinite(seconds) || seconds <= 0) return 30;
+    return Math.max(1, Math.ceil(seconds));
+}
+
 function bobFetch(url, options) {
     options = options || {};
     return new Promise(function (resolve, reject) {
@@ -321,7 +333,7 @@ function bobFetch(url, options) {
                 url: url,
                 header: options.headers || {},
                 body: body,
-                timeout: 30,
+                timeout: toBobTimeoutSeconds(options.timeout),
                 handler: function (resp) {
                     var hasStatus = resp && resp.response && resp.response.statusCode != null;
                     if (resp && resp.error && !hasStatus) {

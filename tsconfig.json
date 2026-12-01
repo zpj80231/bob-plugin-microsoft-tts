@@ -2,12 +2,13 @@
   "compilerOptions": {
     "target": "ES2018",
     "module": "CommonJS",
+    "lib": ["ES2018", "DOM"],
+    "types": ["node"],
     "rootDir": "src",
-    "outDir": "dist",
     "strict": true,
     "esModuleInterop": false,
     "skipLibCheck": true,
-    "declaration": true
+    "noEmit": true
   },
   "include": ["src/**/*.ts", "src/**/*.d.ts"]
 }

@@ -13,6 +13,7 @@
 import type { SynthesisRequest } from '../types';
 import { makeError } from '../util/error';
 import { looksLikeAudioBytes } from '../core/audio';
+import { computeTtsTimeoutMs, parseRateMultiplier } from '../core/tts-timeout';
 import { normalizeBytes } from '../util/bytes';
 import { withRetry } from '../util/retry';
 
@@ -32,11 +33,7 @@ import { withRetry } from '../util/retry';
  * @returns OpenAI speed 浮点数倍率，最小值为 `0.1`
  */
 export function rateToSpeed(rate: string | undefined): number {
-    if (typeof rate !== 'string') return 1.0;
-    const match = rate.match(/^([+-])(\d{1,3})%$/);
-    if (!match) return 1.0;
-    const delta = parseInt(match[2], 10) / 100;
-    return match[1] === '+' ? 1 + delta : Math.max(0.1, 1 - delta);
+    return parseRateMultiplier(rate);
 }
 
 /**
@@ -128,7 +125,7 @@ export function resolveOpenAiSpeechEndpoint(endpoint: string): string {
  * @throws 当端点为空、请求失败、响应状态码异常或返回数据非音频格式时抛出错误
  */
 export async function synthesizeViaOpenAiGateway(params: SynthesisRequest): Promise<number[]> {
-    if (!params.customEndpoint || params.customEndpoint.indexOf('http') !== 0) {
+    if (!params.customEndpoint || !/^https?:\/\//i.test(params.customEndpoint.trim())) {
         throw makeError('api', '自建网关地址为空或不是 http(s) URL');
     }
 
@@ -153,6 +150,7 @@ export async function synthesizeViaOpenAiGateway(params: SynthesisRequest): Prom
                 method: 'POST',
                 headers: headers,
                 body: JSON.stringify(payload),
+                timeout: computeTtsTimeoutMs(params.text, params.rate),
             });
         } catch (error) {
             throw makeError('api', '自建网关请求失败：' + (error instanceof Error ? error.message : String(error)));

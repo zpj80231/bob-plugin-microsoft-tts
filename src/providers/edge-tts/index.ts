@@ -23,6 +23,7 @@ import type {SynthesisRequest} from '../../types';
 import {makeError} from '../../util/error';
 import {delay} from '../../util/async';
 import {buildSsml} from '../../core/ssml';
+import {splitText} from '../../core/text-split';
 import {
     buildSpeechConfig,
     buildWebSocketHeaders,
@@ -39,6 +40,28 @@ import {computeTtsTimeoutMs} from '../../core/tts-timeout';
  * @description Edge 大声朗读 WebSocket 协议支持的 MP3 输出格式。
  */
 const DEFAULT_OUTPUT_FORMAT = 'audio-24khz-96kbitrate-mono-mp3';
+
+/**
+ * Edge 协议支持的输出格式白名单
+ * @description 实测仅 24kHz MP3 稳定可用；用户配置为 48kHz 等格式时回退到默认值。
+ */
+const SUPPORTED_OUTPUT_FORMATS = new Set([
+    'audio-24khz-48kbitrate-mono-mp3',
+    'audio-24khz-96kbitrate-mono-mp3',
+    'audio-24khz-160kbitrate-mono-mp3',
+]);
+
+/**
+ * 单块文本最大字符数
+ * @description 超过此值的文本会按句子边界分块后逐块合成，再拼接音频。
+ *   取 1500 与 Azure 认知服务保持一致，避免单次 WebSocket 请求过长。
+ */
+const MAX_CHUNK_SIZE = 1500;
+
+/**
+ * 最大分块数量，超过此值拒绝合成
+ */
+const MAX_CHUNKS = 40;
 
 /**
  * 最大尝试次数（含首次）
@@ -147,15 +170,14 @@ interface SocketFailureClassification {
 
 /**
  * 解析音频输出格式
- * @description 校验用户配置的输出格式，仅支持包含 `'mp3'` 的格式字符串，
+ * @description 仅接受 {@link SUPPORTED_OUTPUT_FORMATS} 白名单内的格式，
  *   其他格式或空值均回退到 {@link DEFAULT_OUTPUT_FORMAT}。
  *
  * @param format - 用户配置的输出格式字符串，如 `'audio-24khz-96kbitrate-mono-mp3'`
  * @returns 有效的 MP3 输出格式字符串
  */
 function resolveOutputFormat(format: string | undefined): string {
-    if (!format) return DEFAULT_OUTPUT_FORMAT;
-    if (format.indexOf('mp3') >= 0) return format;
+    if (format && SUPPORTED_OUTPUT_FORMATS.has(format)) return format;
     return DEFAULT_OUTPUT_FORMAT;
 }
 
@@ -667,8 +689,9 @@ async function synthesizeWithRetry(params: SynthesisRequest, outputFormat: strin
 /**
  * 通过 Edge 大声朗读 WebSocket 协议进行语音合成
  * @description 使用 Bob 的 `$websocket` API 与 Microsoft Edge 大声朗读服务建立
- *   WebSocket 连接，发送 SSML 请求并接收合成音频数据。成功音频会进入
- *   Provider 路由层的通用内存缓存。
+ *   WebSocket 连接，发送 SSML 请求并接收合成音频数据。短文本单次请求；
+ *   超过 {@link MAX_CHUNK_SIZE} 的文本按句子边界分块，逐块合成后拼接音频。
+ *   成功音频会进入 Provider 路由层的通用内存缓存。
  *
  * @param params - 语音合成请求参数
  * @returns MP3 格式的音频字节数组（`number[]`）
@@ -679,6 +702,26 @@ export async function synthesizeViaEdgeTts(params: SynthesisRequest): Promise<nu
         throw makeError('api', 'Edge TTS 需要 Bob 1.6.0+ 的 $websocket API');
     }
 
+    const cleanText = params.text.trim();
+    if (!cleanText) {
+        throw makeError('api', '文本内容为空');
+    }
+
     const outputFormat = resolveOutputFormat(params.outputFormat);
-    return synthesizeWithRetry(params, outputFormat);
+    const singleParams = { ...params, text: cleanText };
+    if (cleanText.length <= MAX_CHUNK_SIZE) {
+        return synthesizeWithRetry(singleParams, outputFormat);
+    }
+
+    const chunks = splitText(cleanText, MAX_CHUNK_SIZE);
+    if (chunks.length > MAX_CHUNKS) {
+        throw makeError('api', `文本过长，分块数量(${chunks.length})超过限制(${MAX_CHUNKS})`);
+    }
+
+    // 逐块串行合成：Edge 端点为 WebSocket 长连接，串行可避免并发握手触发限流。
+    const audioChunks: number[][] = [];
+    for (const chunk of chunks) {
+        audioChunks.push(await synthesizeWithRetry({ ...params, text: chunk }, outputFormat));
+    }
+    return concatBytes(audioChunks);
 }

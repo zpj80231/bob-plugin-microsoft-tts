@@ -12,6 +12,26 @@
 declare const $option: Record<string, string> | undefined;
 
 /**
+ * 带毫秒级超时的 fetch 请求选项。
+ *
+ * 标准 `RequestInit` 不包含 `timeout` 字段，但 `vendor/bob-shim.js` 注入的 fetch
+ * 会读取它并换算成 Bob `$http.request` 的秒级超时。这里做结构化扩展，
+ * 避免在调用处使用类型断言。
+ */
+type FetchOptionsWithTimeout = RequestInit & {
+    /** 请求超时（毫秒）；未提供时由 shim 回退到 30 秒 */
+    timeout?: number;
+};
+
+/**
+ * 扩展全局 fetch 声明，允许传入 `timeout` 选项。
+ *
+ * 与标准 fetch 签名保持兼容：多出的 `timeout` 字段在 shim 中被消费，
+ * 在原生 fetch 环境（如 Node）中会被忽略。
+ */
+declare function fetch(input: RequestInfo | URL, init?: FetchOptionsWithTimeout): Promise<Response>;
+
+/**
  * Bob 数据转换工具，提供字节数组到 Base64 的编码能力。
  *
  * 在 JavaScriptCore 环境中替代 `Buffer` / `btoa` 等 API。

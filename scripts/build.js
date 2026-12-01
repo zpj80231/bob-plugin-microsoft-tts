@@ -20,13 +20,12 @@
  */
 
 import {execSync} from 'node:child_process';
-import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import esbuild from 'esbuild';
 import AdmZip from 'adm-zip';
-import {buildAppcastEntry, upsertAppcast} from './appcast.js';
+import {buildAppcastEntry, computeSha256, upsertAppcast} from './appcast.js';
 import {buildAppcastDescription, loadReleaseNotes} from './release-notes.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -53,7 +52,7 @@ console.log(`Building version: ${version} (tag: ${tag})`);
 syncVersion();
 esbuildBuild();
 zipBundle();
-const sha256 = computeSha256();
+const sha256 = computeSha256(artifactPath);
 updateAppcast();
 generateReleaseNotes();
 
@@ -167,14 +166,6 @@ function zipBundle() {
     }
     zip.writeZip(artifactPath);
     console.log(`Packed → ${path.relative(root, artifactPath)}`);
-}
-
-/**
- * 计算产物的 SHA256 哈希值
- * 用于 appcast.json 中的校验字段，Bob 下载插件后会验证此值。
- */
-function computeSha256() {
-    return crypto.createHash('sha256').update(fs.readFileSync(artifactPath)).digest('hex');
 }
 
 /**

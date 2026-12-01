@@ -7,6 +7,8 @@
  * 根据是否指定情感风格（style），自动选择是否包裹 `<mstts:express-as>` 标签。
  */
 
+import type { SynthesisRequest } from '../types';
+
 /**
  * 对字符串进行 XML 转义，替换 XML 特殊字符为对应实体引用。
  *
@@ -21,8 +23,6 @@ export function escapeXml(value: string): string {
         .replace(/"/g, '&quot;')
         .replace(/'/g, '&apos;');
 }
-
-import type { SynthesisRequest } from '../types';
 
 /**
  * 根据语音合成参数构建完整的 SSML 字符串。
@@ -56,15 +56,19 @@ export function buildSsml(options: SynthesisRequest): string {
     const escapedText = escapeXml(options.text);
     const escapedVoice = escapeXml(options.voice);
     const escapedLocale = escapeXml(options.locale);
+    const escapedRate = escapeXml(rate);
+    const escapedPitch = escapeXml(pitch);
+    const escapedVolume = escapeXml(volume);
 
     if (options.style) {
-        return `<speak xmlns="http://www.w3.org/2001/10/synthesis" 
-                   xmlns:mstts="http://www.w3.org/2001/mstts" 
-                   version="1.0" 
+        const escapedStyle = escapeXml(options.style);
+        return `<speak xmlns="http://www.w3.org/2001/10/synthesis"
+                   xmlns:mstts="http://www.w3.org/2001/mstts"
+                   version="1.0"
                    xml:lang="${escapedLocale}">
                 <voice name="${escapedVoice}">
-                    <mstts:express-as style="${options.style}" styledegree="2.0">
-                        <prosody rate="${rate}" pitch="${pitch}" volume="${volume}">
+                    <mstts:express-as style="${escapedStyle}" styledegree="2.0">
+                        <prosody rate="${escapedRate}" pitch="${escapedPitch}" volume="${escapedVolume}">
                             ${escapedText}
                         </prosody>
                     </mstts:express-as>
@@ -72,11 +76,11 @@ export function buildSsml(options: SynthesisRequest): string {
             </speak>`;
     }
 
-    return `<speak xmlns="http://www.w3.org/2001/10/synthesis" 
-                   version="1.0" 
+    return `<speak xmlns="http://www.w3.org/2001/10/synthesis"
+                   version="1.0"
                    xml:lang="${escapedLocale}">
                 <voice name="${escapedVoice}">
-                    <prosody rate="${rate}" pitch="${pitch}" volume="${volume}">
+                    <prosody rate="${escapedRate}" pitch="${escapedPitch}" volume="${escapedVolume}">
                         ${escapedText}
                     </prosody>
                 </voice>

@@ -16,6 +16,7 @@ import { makeError } from '../util/error';
 import { normalizeBytes } from '../util/bytes';
 import { rawPcmToWavBytes } from '../core/audio';
 import { buildSsml } from '../core/ssml';
+import { computeTtsTimeoutMs } from '../core/tts-timeout';
 import { withRetry } from '../util/retry';
 import { USER_AGENT } from '../config';
 
@@ -60,6 +61,7 @@ export async function synthesizeViaAzureTrial(params: SynthesisRequest): Promise
                 ttsAudioFormat: 'raw-24khz-16bit-mono-pcm',
                 ssml: ssml,
             }),
+            timeout: computeTtsTimeoutMs(params.text, params.rate),
         });
 
         if (!response.ok) {
