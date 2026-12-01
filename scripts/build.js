@@ -62,14 +62,17 @@ console.log(`✅ SHA256: ${sha256}`);
 
 /**
  * 检测版本号
- * 优先级：VERSION 环境变量 > GITHUB_REF_NAME > git tag > package.json
- * CI 中 tag 触发时 GITHUB_REF_NAME 为 "v1.0.0" 格式，会自动去掉 "v" 前缀。
+ * 优先级：VERSION 环境变量 > GITHUB_REF_NAME（仅当形如版本 tag）> git tag > package.json
+ *
+ * 注意：GITHUB_REF_NAME 在 tag 触发时是 `v1.0.0`，但在分支 push 触发时是分支名
+ * （如 `main`）。只有形如 `v1.0.0` / `1.0.0` 时才当作版本号，否则继续走后续兜底，
+ * 避免 CI 在 main 上构建时把 `main` 误当成版本号去查 CHANGELOG。
  */
 function detectVersion() {
     if (process.env.VERSION) {
         return process.env.VERSION.replace(/^v/, '');
     }
-    if (process.env.GITHUB_REF_NAME) {
+    if (process.env.GITHUB_REF_NAME && isVersionRef(process.env.GITHUB_REF_NAME)) {
         return process.env.GITHUB_REF_NAME.replace(/^v/, '');
     }
     try {
@@ -82,6 +85,16 @@ function detectVersion() {
         const pkg = readJson(pkgPath);
         return pkg.version;
     }
+}
+
+/**
+ * 判断 ref 是否形如版本号（`v1.2.3` 或 `1.2.3`）
+ *
+ * @param {string} ref - 待判断的 ref 名
+ * @returns {boolean} 是否可当作版本号
+ */
+function isVersionRef(ref) {
+    return /^v?\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/.test(ref);
 }
 
 /**
