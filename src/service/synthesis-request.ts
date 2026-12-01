@@ -39,7 +39,8 @@ export function readProviderOption(options: OptionBag): ProviderId {
  * @description 将 Bob 查询参数和运行时选项组装为标准化的 {@link SynthesisRequest} 对象。
  *   各字段读取逻辑：
  *   - `providerId`：通过 {@link readProviderOption} 从选项中读取；
- *   - `text`：直接取自 Bob 查询的 `text` 字段；
+ *   - `text`：取自 Bob 查询的 `text` 字段并去除首尾空白，保证各 Provider
+ *     与缓存 key 使用同一份归一化文本；
  *   - `locale`：通过 {@link resolveLocale} 将 Bob 语种代码转换为 Azure Locale；
  *   - `voice`：优先读取 `"<locale>-speaker"` 选项（如 `"zh-CN-speaker"`），
  *     为空时使用 `config.ts` 中的默认发音人；
@@ -56,7 +57,7 @@ export function createSynthesisRequest(query: BobQuery, options: OptionBag): Syn
     const locale = resolveLocale(query.lang);
     return {
         providerId: readProviderOption(options),
-        text: query.text,
+        text: query.text.trim(),
         locale,
         voice: readOption(options, `${locale}-speaker`) || defaultVoices[locale],
         rate: readOption(options, 'rate') || '+0%',

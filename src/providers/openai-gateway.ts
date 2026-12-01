@@ -85,22 +85,24 @@ export function volumeToVoicecraftVolume(volume: string | undefined): string {
 /**
  * 解析并补全 OpenAI Speech API 端点 URL
  * @description 确保用户配置的端点 URL 指向 OpenAI 兼容的 `/v1/audio/speech` 路径。
- *   若 URL 已以 `/v1/audio/speech` 结尾则直接使用，否则去除末尾斜杠后追加该路径。
+ *   先去除末尾斜杠，再判断是否已以该路径结尾，避免
+ *   `.../v1/audio/speech/` 被重复拼接成 `.../v1/audio/speech/v1/audio/speech`。
  *
  * @example
  *   `resolveOpenAiSpeechEndpoint('https://api.example.com')` → `'https://api.example.com/v1/audio/speech'`
  *   `resolveOpenAiSpeechEndpoint('https://api.example.com/v1/audio/speech')` → `'https://api.example.com/v1/audio/speech'`
+ *   `resolveOpenAiSpeechEndpoint('https://api.example.com/v1/audio/speech/')` → `'https://api.example.com/v1/audio/speech'`
  *   `resolveOpenAiSpeechEndpoint('https://api.example.com/')` → `'https://api.example.com/v1/audio/speech'`
  *
  * @param endpoint - 用户配置的网关地址
  * @returns 补全后的完整 API 端点 URL
  */
 export function resolveOpenAiSpeechEndpoint(endpoint: string): string {
-    const trimmed = endpoint.trim();
+    const trimmed = endpoint.trim().replace(/\/+$/, '');
     if (trimmed.endsWith('/v1/audio/speech')) {
         return trimmed;
     }
-    return trimmed.replace(/\/+$/, '') + '/v1/audio/speech';
+    return trimmed + '/v1/audio/speech';
 }
 
 /**
