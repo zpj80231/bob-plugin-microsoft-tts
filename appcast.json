@@ -2,6 +2,14 @@
   "identifier": "io.zpj80231.bob-plugin-microsoft-tts",
   "versions": [
     {
+      "version": "1.3.0",
+      "desc": "【新功能】\n• Edge TTS 支持长文本分块：超过 1500 字的文本按中英文句子边界拆分，逐块串行合成后拼接音频\n• 所有 HTTP 请求按文本长度自适应超时：短文本更快失败，长文本获得更充足的等待时间（此前固定 30 秒）\n\n【修复】\n• 修复 OpenAI 兼容网关端点带尾斜杠时路径被重复拼接为 .../v1/audio/speech/v1/audio/speech 导致 404 的问题\n• 修复长文本分块在英文单词、小数点、缩写和版本号（如 3.14、a.m.、v1.2.0）处被切断的问题\n• 修复 HTTP 请求的 timeout 参数未生效、Azure 认知服务与体验服务请求固定 30 秒超时的问题\n• 补齐 Azure 体验服务与 OpenAI 兼容网关的空文本校验，空文本不再发起无效请求\n• SSML 的语速、音调、音量、情感风格属性统一做 XML 转义\n• Provider 配置缺失或非法时回退到 Edge TTS，与插件默认方案保持一致\n\n【说明】\n• 新增单元测试与 CI 工作流，构建前自动执行类型检查与测试",
+      "sha256": "99644f2eaf1ec0216cedb9cbd44cad2e00fa3696674688be488bbd63ae48a302",
+      "url": "https://github.com/zpj80231/bob-plugin-microsoft-tts/releases/download/v1.3.0/bob-plugin-microsoft-tts-v1.3.0.bobplugin",
+      "minBobVersion": "1.8.0",
+      "timestamp": 1796116076906
+    },
+    {
       "version": "1.2.0",
       "desc": "【新功能】\n• 新增所有 Provider 通用的音频 LRU 缓存：5 分钟 TTL、最多 10 条，相同请求并发合并\n• Edge TTS 超时预算按文本长度自适应：50 个有效发音单位以内 8 秒，最长 55 秒\n\n【修复】\n• Edge TTS 重试改为 500ms 起步的指数退避，握手超时改为 4~6 秒，慢握手最多重试一次\n• 完善 HTTP 重试、长文本分块、Azure Token 校验和 Provider 兼容性\n• 统一 Edge WebSocket 永久错误分类和请求截止时间，避免慢请求重复重试\n• 修复 Bob 运行时缺失定时器时 setTimeout 不可用的问题\n• Edge TTS WebSocket 超时改为跟随本次请求预算，避免长文本被提前截断\n\n【说明】\n• 音频缓存仅保存在内存中，根据策略过期或 Bob 重启后自动清空",
       "sha256": "dd1c35534905e1bf50e0c4b4768b7c1037538f81a2668713eb07ba0142c387f4",
