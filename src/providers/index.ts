@@ -54,9 +54,8 @@ function buildCacheKey(request: SynthesisRequest, providerId: ProviderId): strin
     return JSON.stringify([
         providerId,
         providerId === 'openai-gateway' ? resolveOpenAiSpeechEndpoint(request.customEndpoint) : '',
-        // 各 Provider 合成前都会 trim 文本，key 必须同样归一化，
-        // 否则 "你好" 与 "你好 " 会各存一份相同音频。
-        request.text.trim(),
+        // 文本已在 createSynthesisRequest 中 trim，这里直接用归一化后的值。
+        request.text,
         request.locale,
         request.voice,
         request.rate,
@@ -98,11 +97,16 @@ export function resolveProviderId(providerId: string | undefined, customEndpoint
 /**
  * 通过 Provider 执行语音合成
  * @description 解析目标 Provider，调用其合成函数获取音频数据并校验。
- * @throws 当 Provider 未找到、音频数据为空或格式不合法时抛出错误
+ *   空文本在此统一拦截，避免各 Provider 重复校验或漏校验。
+ * @throws 当文本为空、Provider 未找到、音频数据为空或格式不合法时抛出错误
  */
 export async function synthesizeWithProvider(
     request: SynthesisRequest,
 ): Promise<number[]> {
+    if (!request.text || !request.text.trim()) {
+        throw makeError('api', '文本内容为空');
+    }
+
     const providerId = resolveProviderId(request.providerId, request.customEndpoint);
     const provider = defaultProviders[providerId];
     if (!provider) {

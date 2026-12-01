@@ -112,24 +112,22 @@ async function processBatchedChunks(
  *
  * @param params - 语音合成请求参数
  * @returns MP3 格式的音频字节数组
- * @throws 当文本为空、分块超限或 API 请求失败时抛出错误
+ * @throws 当分块超限或 API 请求失败时抛出错误
  */
 export async function synthesizeViaAzureCognitive(params: SynthesisRequest): Promise<number[]> {
-    const cleanText = params.text.trim();
-    if (!cleanText) {
-        throw makeError('api', '文本内容为空');
+    // 文本已在 createSynthesisRequest 中 trim，且空文本由路由层统一拦截。
+    const text = params.text;
+
+    if (text.length <= MAX_CHUNK_SIZE) {
+        return fetchAudioChunkWithRetry(params);
     }
 
-    if (cleanText.length <= MAX_CHUNK_SIZE) {
-        return fetchAudioChunkWithRetry({ ...params, text: cleanText });
-    }
-
-    const chunks = splitText(cleanText, MAX_CHUNK_SIZE);
+    const chunks = splitText(text, MAX_CHUNK_SIZE);
     if (chunks.length > MAX_CHUNKS) {
         throw makeError('api', `文本过长，分块数量(${chunks.length})超过限制(${MAX_CHUNKS})`);
     }
 
-    const audioChunks = await processBatchedChunks(chunks, { ...params, text: cleanText });
+    const audioChunks = await processBatchedChunks(chunks, params);
 
     return concatBytes(audioChunks);
 }

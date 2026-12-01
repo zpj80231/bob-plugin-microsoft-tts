@@ -702,18 +702,14 @@ export async function synthesizeViaEdgeTts(params: SynthesisRequest): Promise<nu
         throw makeError('api', 'Edge TTS 需要 Bob 1.6.0+ 的 $websocket API');
     }
 
-    const cleanText = params.text.trim();
-    if (!cleanText) {
-        throw makeError('api', '文本内容为空');
-    }
-
+    // 文本已在 createSynthesisRequest 中 trim，且空文本由路由层统一拦截。
+    const text = params.text;
     const outputFormat = resolveOutputFormat(params.outputFormat);
-    const singleParams = { ...params, text: cleanText };
-    if (cleanText.length <= MAX_CHUNK_SIZE) {
-        return synthesizeWithRetry(singleParams, outputFormat);
+    if (text.length <= MAX_CHUNK_SIZE) {
+        return synthesizeWithRetry(params, outputFormat);
     }
 
-    const chunks = splitText(cleanText, MAX_CHUNK_SIZE);
+    const chunks = splitText(text, MAX_CHUNK_SIZE);
     if (chunks.length > MAX_CHUNKS) {
         throw makeError('api', `文本过长，分块数量(${chunks.length})超过限制(${MAX_CHUNKS})`);
     }
